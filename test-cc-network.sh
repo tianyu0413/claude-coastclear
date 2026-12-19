@@ -284,6 +284,35 @@ printf '%s\n' '⑱ 六秒慢响应允许成功，使用真实参数解析的离�
   [[ "$result" == '5.6.7.8|0.010|6.000|6.010|6.020000|200' ]] || exit 1
 ) && echo '  ✓ 六秒响应成功，参数为连接 10 秒 / 总计 12 秒' || FAIL=1
 
+MOCK_TZ=Asia/Taipei
+set_sample "$NEW_IP" "$NEW_IP" "2001:0DB8::1"
+run_sample || true; run_sample || true
+check "跨协议切换不计为换 IP" "$(awk -F'|' 'END {print $5}' "$HISTORY")" 0
+check "双栈按协议分别判定" "$(value "$STATUS" ipv4_state)/$(value "$STATUS" ipv6_state)/$(value "$STATUS" consistent)" match/single/1
+check "第三路 IPv6 可确认时区" "$(value "$STATUS" region_state)/$(value "$STATUS" timezone_ip)" ok/2001:db8::1
+set_sample "2001:db8::2" "$NEW_IP" "2001:db8::1"
+run_sample || true
+check "IPv6 同协议冲突" "$(value "$STATUS" ipv6_state)/$(value "$STATUS" consistent)" conflict/0
+set_sample "2001:db8::1" "" "$NEW_IP"
+run_sample || true
+check "双栈缺一路不可确认" "$(value "$STATUS" consistent)" unknown
+(
+  curl() {
+    while [[ "$1" != -o ]]; do shift; done
+    printf '%s\n' "$BODY" >"$2"
+    printf '0|0|0|1|200'
+    return "$RC"
+  }
+  RC=0; BODY=$'ip=2001:DB8::1\nloc=TW'
+  result=$(get_first_ip https://www.cloudflare.com/cdn-cgi/trace)
+  [[ "$result" == "2001:db8::1|"* ]] || exit 1
+  BODY='ip=999.1.2.3'
+  result=$(get_first_ip https://www.cloudflare.com/cdn-cgi/trace)
+  [[ "$result" == *"地址解析失败" ]] || exit 1
+  RC=28; result=$(get_first_ip https://offline.test/ip)
+  [[ "$result" == *"请求超时" ]] || exit 1
+) && echo "  ✓ 双栈解析、无效地址和超时分类" || FAIL=1
+
 if [[ $FAIL -eq 0 ]]; then
   echo
   echo "全部通过"

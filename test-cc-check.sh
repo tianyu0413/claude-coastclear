@@ -51,6 +51,13 @@ echo "② 权重表合计必须正好 100(防止加信号时算错总分)"
 total=0; for r in "${SIGNALS[@]}"; do IFS='~' read -r _ _ w _ _ <<<"$r"; total=$((total+w)); done
 check "权重合计" "$total" 100
 
+base_signals; CF_IP=2001:db8::1; IPV6="$CF_IP"; IPV6_CC=US; IPV6_STATUS=ok; compute_score
+check "Cloudflare 与 IPv6 匹配不误报多层代理" "$SCORE/$ISSUES" "100/"
+CF_IP=2001:db8::2; compute_score
+check "同协议地址不同仍提示" "$(printf '%s' "$ISSUES" | grep -c '同协议出口地址不同')" 1
+base_signals; CF_IP=2001:db8::1; compute_score
+check "没有同族参考时不声称存在额外代理" "$ISSUES" ""
+
 echo "③ 国内直连(CN/API403/三路不一致/国内DNS/中文区域) => 高风险"
 base_signals
 COUNTRY=CN; COUNTRY2=CN; API_CODE=403; WEB_CODE=403; CONSISTENT=0
@@ -77,12 +84,12 @@ before=$SCORE; SYS_TZ=America/New_York; compute_score
 check "分数 +5" "$SCORE" "$((before + 5))"
 check "时区不再可修" "$FIXABLE_TZ" ""
 
-echo "⑥ PAC 分流 + 多层代理 + 情报冲突 => 各自扣分并给建议"
+echo "⑥ PAC 分流 + 同协议出口不同 + 情报冲突 => 各自扣分并给建议"
 base_signals
 PAC_ON=1; PROXY_MODE="系统 HTTP 代理 + PAC 分流"; CF_IP=9.9.9.9; COUNTRY2=JP
 compute_score
 check "点名 PAC" "$(echo "$ISSUES" | grep -c 'PAC 自动分流')" 1
-check "点名多层代理" "$(echo "$ISSUES" | grep -c '链路上还有一层代理')" 1
+check "提示同协议出口不同" "$(echo "$ISSUES" | grep -c '同协议出口地址不同')" 1
 check "点名情报冲突" "$(echo "$ISSUES" | grep -c 'IP 情报库对同一出口.*国家码判定不一致')" 1
 
 echo "⑦ DNS 被污染 => 扣满 6 分"
@@ -252,7 +259,8 @@ cat >"$NETWORK_HISTORY" <<EOF
 ${old}|4|stable|1.1.1.1|1|1|1|1|1|1|1|1|1
 $((now - 120))|50|failure|1.1.1.1|0|10|0|10|0|10|0|10|0
 $((now - 60))|5|verifying|1.1.1.1|0|1|1|1|1|1|1|1|1
-${now}|4|stable|2.2.2.2|1|1|1|1|1|1|1|1|1
+$((now - 1))|4|stable|2.2.2.2|1|1|1|1|1|1|1|1|1
+${now}|4|stable|2001:db8::1|1|1|1|1|1|1|1|1|1
 EOF
 parse_stability
 check "24h 仅统计一次确认变化" "$IP_CHANGES" 1
@@ -352,14 +360,46 @@ for TEST_DNS_IP in 198.17.0.1 198.20.0.1 198.51.100.1 192.168.1.1 ''; do
     check "拒绝 ${TEST_DNS_IP:-空响应}" accepted rejected
   fi
 done
-networksetup() { printf '%s\n' 114.114.114.114; }
-cc_admin() { printf '%s\n' "$@" >"$TEST_DATA_DIR/dns-command"; return "$TEST_ADMIN_STATUS"; }
+function /usr/sbin/networksetup {
+  case "$1" in
+    -getdnsservers) cat "$TEST_DATA_DIR/current-dns" ;;
+    -setdnsservers)
+      printf '%s\n' "$@" >"$TEST_DATA_DIR/direct-dns-command"
+      [[ "$TEST_DIRECT_STATUS" == 0 ]] || return "$TEST_DIRECT_STATUS"
+      if [[ "$TEST_DIRECT_WRITES" == 1 ]]; then
+        printf '%s\n' "$3" >"$TEST_DATA_DIR/current-dns"
+      fi
+      ;;
+  esac
+}
+cc_admin() {
+  printf '%s\n' "$@" >"$TEST_DATA_DIR/dns-command"
+  [[ "$TEST_ADMIN_STATUS" == 0 ]] || return "$TEST_ADMIN_STATUS"
+  if [[ "$TEST_ADMIN_WRITES" == 1 ]]; then
+    printf '%s\n' "$4" >"$TEST_DATA_DIR/current-dns"
+  fi
+}
 dscacheutil() { :; }
-TEST_DNS_IP=198.18.0.59; TEST_ADMIN_STATUS=0
+TEST_DNS_IP=198.18.0.59
+TEST_DIRECT_STATUS=0; TEST_DIRECT_WRITES=1; TEST_ADMIN_STATUS=0; TEST_ADMIN_WRITES=1
+printf '%s\n' 114.114.114.114 >"$TEST_DATA_DIR/current-dns"
 output=$(fix_dns_servers 'Wi-Fi')
-check "仅设置 1.1.1.1" "$(cat "$TEST_DATA_DIR/dns-command")" "$(printf '%s\n' /usr/sbin/networksetup -setdnsservers Wi-Fi 1.1.1.1)"
+check "直接写入 1.1.1.1" "$(cat "$TEST_DATA_DIR/direct-dns-command")" "$(printf '%s\n' -setdnsservers Wi-Fi 1.1.1.1)"
+check "直接写入生效时无需管理员授权" "$(test ! -e "$TEST_DATA_DIR/dns-command" && echo yes)" yes
 check "保留原 DNS 备份" "$(cat "$DATA_DIR/dns_backup")" "114.114.114.114 "
 check "说明代理接管而非上游可信" "$(echo "$output" | grep -c '未验证其实际上游')" 1
+
+printf '%s\n' 114.114.114.114 >"$TEST_DATA_DIR/current-dns"
+TEST_DIRECT_WRITES=0
+fix_dns_servers 'Wi-Fi' >/dev/null
+check "直接写入未生效时请求授权" "$(cat "$TEST_DATA_DIR/dns-command")" "$(printf '%s\n' /usr/sbin/networksetup -setdnsservers Wi-Fi 1.1.1.1)"
+check "授权后读回 1.1.1.1" "$(cat "$TEST_DATA_DIR/current-dns")" 1.1.1.1
+
+printf '%s\n' 114.114.114.114 >"$TEST_DATA_DIR/current-dns"
+TEST_DIRECT_STATUS=1; TEST_ADMIN_WRITES=0
+if fix_dns_servers 'Wi-Fi' >/dev/null; then
+  check "授权后写入未生效不能报告成功" success failure
+fi
 TEST_ADMIN_STATUS=1
 if fix_dns_servers 'Wi-Fi' >/dev/null; then
   check "授权失败不能报告成功" success failure

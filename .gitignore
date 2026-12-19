@@ -1,8 +1,6 @@
 # 构建产物
 menubar/*.app/
 menubar/cc
-menubar/cc-arm64
-menubar/cc-x86_64
 *.dmg
 
 # 运行时数据 / 日志(含本机 IP，勿提交)

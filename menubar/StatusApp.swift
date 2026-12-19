@@ -357,7 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.behavior = .removalAllowed
         // 遗留复核优先复用已有浏览器数据，不因启动而重新打开浏览器。
         if readStatus(claudeProbeStatePath)["state"] == "verifying" {
-            lastExitIP = readStatus(claudeStatusPath)["ip"] ?? ""
+            lastExitIP = exitKey(readStatus(claudeStatusPath))
         }
         refresh()
         notify("cc已启动", "图标在屏幕右上角菜单栏 🌐，点击查看出口IP与时区")
@@ -485,6 +485,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let txt = try? String(contentsOfFile: networkHistoryPath, encoding: .utf8) else { return [] }
         let now = Date().timeIntervalSince1970
         let cutoff = now - 24 * 3600
+        var previousIPv6: Bool?
         return txt.split(separator: "\n").compactMap { line in
             let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
             guard f.count >= 13,
@@ -509,8 +510,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  ttfbSeconds: number(index + 2), httpCode: code(index + 3))
             }
 
+            let confirmed = f[2] == "stable" || f[2] == "inconsistent"
+            let isIPv6 = f[3].contains(":")
+            let changed = confirmed && f[4] == "1" && (previousIPv6 == nil || previousIPv6 == isIPv6)
+            if confirmed { previousIPv6 = isIPv6 }
             return NetworkHistoryPoint(timestamp: timestamp, totalSeconds: total, result: f[2], ip: f[3],
-                                       ipChanged: f[4] == "1",
+                                       ipChanged: changed,
                                        cn: sample(total: cnSeconds, ok: cnOK, metricsAt: 13),
                                        intl: sample(total: intlSeconds, ok: intlOK, metricsAt: 17),
                                        gfw: sample(total: gfwSeconds, ok: gfwOK, metricsAt: 21),
@@ -567,11 +572,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(disabled("cc · 仅检测，修复需确认"))
         menu.addItem(.separator())
+        let dualStack = s["ipv4_state"] == "single" || s["ipv6_state"] == "single"
         let head: String
         switch network {
-        case "unstable": head = consistent == "0" ? "检测到出口分流（检测未完整）⚠️" : "出口检测未完成 ⚠️"
-        case "verifying": head = consistent == "0" ? "检测到出口分流（复核中）⚠️" : "出口探测结果复核中…"
-        default: head = consistent == "1" ? "出口 IP 一致 ✅" : (s.isEmpty ? "尚无检测数据" : "出口 IP 异常 ⚠️")
+        case "unstable": head = consistent == "0" ? "同协议出口不一致（检测未完整）⚠️" : "出口检测未完成 ⚠️"
+        case "verifying": head = consistent == "0" ? "同协议出口不一致（复核中）⚠️" : "出口探测结果复核中…"
+        default: head = consistent == "1" ? (dualStack ? "双栈出口 · 同协议地址无冲突" : "出口 IP 一致 ✅") : (s.isEmpty ? "尚无检测数据" : "同协议出口不一致 ⚠️")
         }
         if s.isEmpty {
             menu.addItem(disabled(head))
@@ -588,17 +594,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let required = Int(s["confirm_required"] ?? "2") ?? 2
         let networkLine: String
         if network == "unstable" {
-            networkLine = "探测状态: 接口波动（连续失败 \(failures) 次，本轮结果未完整）"
+            networkLine = "探测状态: 检测未完成（连续失败 \(failures) 次，本轮结果未完整）"
         } else if network == "verifying", failures > 0 {
-            networkLine = "探测状态: 单次接口波动（\(failures)/\(required)，本轮结果未完整）"
+            networkLine = "探测状态: 单次检测失败（\(failures)/\(required)，本轮结果未完整）"
         } else if network == "verifying" {
             networkLine = "出口状态: 正在复核（\(confirmations)/\(required)，本轮结果未完整）"
         } else if s.isEmpty {
             networkLine = "探测状态: 尚未检测"
         } else {
-            networkLine = "探测状态: 正常"
+            networkLine = "探测状态: 三路已完成"
         }
         menu.addItem(disabled(networkLine))
+        for (key, label) in [("cn", "国内"), ("intl", "国外"), ("gfw", "第三路"), ("google", "Google 204")] {
+            if let reason = s[key + "_error"], !reason.isEmpty {
+                menu.addItem(disabled("\(label) · \(reason)"))
+            }
+        }
+        let summaries = ["match": "地址一致", "conflict": "地址不一致", "single": "仅一路样本"]
+        for family in ["4", "6"] {
+            if let state = s["ipv" + family + "_state"], let summary = summaries[state] {
+                menu.addItem(disabled("IPv\(family) · \(summary)"))
+            }
+        }
         if let latest = history.last {
             let failedRoutes = NetworkRoute.allCases.filter { !latest.succeeded($0) }.map(\.title)
             if !failedRoutes.isEmpty {
@@ -621,6 +638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if regionConfirmed {
             menu.addItem(disabled("本轮出口时区: \(authority) → \(timezoneTarget)"))
         } else {
+            if let reason = s["timezone_detail"], !reason.isEmpty { menu.addItem(disabled(reason)) }
             menu.addItem(disabled("地区状态: \(currentRegionTitle(s))"))
             menu.addItem(disabled("历史出口时区: \(authority) → \(timezoneTarget)（仅供参考）"))
             menu.addItem(disabled("历史地区确认时间: \(s["region_last_success"] ?? "未知")"))
@@ -836,12 +854,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // ── Claude 环境体检 ──────────────────────────────────────────
     // 出口 IP 变了才自动重测(环境画像只跟着出口走)，避免每分钟去敲 anthropic API
+    private func exitKey(_ s: [String: String]) -> String {
+        ["cn", "intl", "gfw"].map { s[$0] ?? "?" }.joined(separator: "|")
+    }
+
     func autoCheckIfExitChanged(_ s: [String: String]) {
         guard (s["network"] ?? "ok") == "ok" else { return }
         let ip = s["gfw"] ?? ""
         guard !ip.isEmpty, ip != "?" else { return }
-        if ip != lastExitIP {
-            lastExitIP = ip
+        let key = exitKey(s)
+        if key != lastExitIP {
+            lastExitIP = key
             fullCheck()
         }
     }
@@ -1727,7 +1750,9 @@ final class BrowserBridge {
             // 兼容旧版失败快照：三个旧 IP 不能作为本轮成功证据。
             const current=n.probe_complete!==undefined || n.network==="ok";
             if(!current)return {state:"unknown",complete:false};
-            const state=new Set(ips).size>1?"0":complete?"1":"unknown";
+            const v6=ips.filter(ip=>ip.includes(":")), v4=ips.filter(ip=>!ip.includes(":"));
+            const conflict=[v4,v6].some(group=>new Set(group).size>1);
+            const state=conflict?"0":complete?"1":"unknown";
             return {state,complete};
           }
 
@@ -1748,7 +1773,7 @@ final class BrowserBridge {
             keepOpen.onclick=()=>{closeCancelled=true;clearInterval(closeTimer);countdownText.textContent="已取消自动关闭，可继续查看报告。";keepOpen.remove();};
             content.replaceChildren();
             const routes=routeEvidence(n);
-            const routeLabel=routes.state==="1"?"三路一致":routes.state==="0"?"检测到出口分流":"检测未完成";
+            const routeLabel=routes.state==="1"?(n.ipv4_state==="single"||n.ipv6_state==="single"?"双栈 · 同协议无冲突":"三路一致"):routes.state==="0"?"同协议出口不一致":"检测未完成";
             const routeClass=routes.state==="1"?"good":routes.state==="0"?"bad":"warn";
             const score=Number(c.score||0), safe=score>=90&&c.grade==="优秀"&&routes.state==="1";
             const riskLevel=txt(c.risklevel||c.grade),riskClass=riskLevel==="安全"?"good":riskLevel==="低风险"?"caution":riskLevel==="中风险"||riskLevel==="待确认"?"warn":"bad";
@@ -1760,11 +1785,14 @@ final class BrowserBridge {
             matrix(matrixHost,"三路出口",routeClass,routeLabel+(routes.complete?"":"（本轮检测未完整）"));
             const routeRows=section("本轮出口探测","仅代表这些探针的实际路径，不能证明所有应用出口一致。");
             addRow(routeRows,"国内侧",txt(n.cn,"未获取"),true); addRow(routeRows,"国外侧",txt(n.intl,"未获取"),true); addRow(routeRows,"第三路",txt(n.gfw,"未获取"),true);
+            for(const [key,label] of [["cn","国内"],["intl","国外"],["gfw","第三路"],["google","Google 204"]])if(n[key+"_error"])addRow(routeRows,label+"失败原因",n[key+"_error"]);
+            for(const family of ["4","6"]){const summary=({match:"地址一致",single:"仅一路样本",conflict:"地址不一致"})[n["ipv"+family+"_state"]];if(summary)addRow(routeRows,"IPv"+family,summary);}
             addRow(routeRows,"上次完整确认（历史参考）",txt(n.last_success)+" · "+txt(n.last_confirmed_ip));
             matrix(matrixHost,"系统时区 ↔ 出口时区",c.systz&&c.iptz&&c.systz===c.iptz?"good":c.iptz&&c.iptz!=="?"?"bad":"neutral",txt(c.systz)+" ↔ "+txt(c.iptz));
             matrix(matrixHost,"浏览器时区 ↔ 出口时区",b.tz&&c.iptz&&b.tz===c.iptz?"good":b.tz&&c.iptz?"bad":"neutral",txt(b.tz)+" ↔ "+txt(c.iptz));
-            matrix(matrixHost,"WebRTC ↔ 权威出口",b.rtc_status==="none"?"good":b.rtc_status==="ok"?(sameIP(b.rtc_srflx,n.gfw||c.ip)?"good":"bad"):"neutral",b.rtc_status==="none"?"无公网候选":txt(b.rtc_srflx)+" ↔ "+txt(n.gfw||c.ip));
-            matrix(matrixHost,"IPv6 ↔ IPv4 国家",c.ipv6==="无"?"good":c.ipv6country&&c.country&&c.ipv6country===c.country?"good":c.ipv6country&&c.ipv6country!=="?"?"bad":"neutral",txt(c.ipv6)+" · "+txt(c.ipv6country));
+            const rtcIP=[c.ip,n.gfw,n.intl,n.cn].find(ip=>ip&&ip.includes(".")&&!ip.includes(":"));
+            matrix(matrixHost,"WebRTC ↔ IPv4 出口",b.rtc_status==="none"?"good":b.rtc_status==="ok"&&rtcIP?(sameIP(b.rtc_srflx,rtcIP)?"good":"bad"):"neutral",b.rtc_status==="none"?"无公网候选":txt(b.rtc_srflx)+" ↔ "+txt(rtcIP));
+            matrix(matrixHost,"IPv6 ↔ IPv4 国家",!rtcIP?"neutral":c.ipv6==="无"?"good":c.ipv6country&&c.country&&c.ipv6country===c.country?"good":c.ipv6country&&c.ipv6country!=="?"?"bad":"neutral",txt(c.ipv6)+" · "+txt(c.ipv6country));
             matrix(matrixHost,"HTTP/JS 浏览器画像",c.brheaders==="ok"?"good":c.brheaders==="conflict"?"bad":"neutral",txt(c.brheaders));
             matrix(matrixHost,"DNS 解析",/^(正常|代理接管)/.test(c.dnsresult||"")?"good":/污染|失败/.test(c.dnsresult||"")?"bad":"warn",txt(c.dnsresult)+" · "+txt(c.dnsanswer));
             matrix(matrixHost,"shell ↔ 浏览器连通性",b.reach_api==="ok"&&c.api&&c.api!=="000"?"good":b.reach_api&&b.reach_api!=="ok"?"bad":"neutral","API shell HTTP "+txt(c.api)+" · 浏览器 "+txt(b.reach_api));

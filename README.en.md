@@ -24,7 +24,7 @@ Claude CoastClear focuses on checking the Claude environment and improves on the
 
 ## Requirements
 
-- macOS 12 or later, Apple silicon or Intel.
+- A Mac with Apple silicon running macOS 12 or later.
 - Xcode Command Line Tools for building: `xcode-select --install`.
 - Checks run through curl, which does not read the system HTTP proxy settings.
 - The app is not signed or notarized. If macOS blocks it on first launch, choose "Open Anyway" in System Settings → Privacy & Security.

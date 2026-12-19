@@ -24,7 +24,7 @@ Claude CoastClear 专注于检查 Claude 运行环境，在原项目基础上做
 
 ## 运行要求
 
-- macOS 12 或以上，Apple 芯片或 Intel。
+- 搭载 Apple 芯片的 Mac，运行 macOS 12 或更高版本。
 - Xcode 命令行工具，用于编译：`xcode-select --install`。
 - 检测通过 curl 进行，不读取系统 HTTP 代理设置。
 - App 未经签名公证，首次打开被拦截时，到「系统设置 → 隐私与安全性」中选择「仍要打开」。

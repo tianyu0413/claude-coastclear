@@ -104,6 +104,8 @@ expectRoute({network:"unstable",consistent:"1",cn:"1.2.3.4",intl:"1.2.3.4",gfw:"
 expectRoute({network:"unstable",probe_complete:"0",cn:"1.2.3.4",intl:"5.6.7.8",gfw:"?"},"0",false);
 expectRoute({network:"unstable",probe_complete:"0",cn:"1.2.3.4",intl:"1.2.3.4",gfw:"?"},"unknown",false);
 expectRoute({network:"ok",probe_complete:"1",cn:"1.2.3.4",intl:"1.2.3.4",gfw:"1.2.3.4"},"1",true);
+expectRoute({network:"ok",cn:"1.2.3.4",intl:"1.2.3.4",gfw:"2001:db8::1"},"1",true);
+expectRoute({network:"ok",cn:"2001:db8::2",intl:"1.2.3.4",gfw:"2001:db8::1"},"0",true);
 expectRoute({},"unknown",false);
 expectRoute({network:"ok",probe_epoch:"1",probe_complete:"1",cn:"1.2.3.4",intl:"1.2.3.4",gfw:"1.2.3.4"},"unknown",false);
 JS

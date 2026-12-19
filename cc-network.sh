@@ -33,6 +33,7 @@ HISTORY_WINDOW=86400
 UNSUPPORTED_COUNTRIES="CN HK MO RU IR KP CU SY BY VE"
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cc-consent.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/cc-ip.sh"
 MODE="check"; REPAIR_CONFIRMED=0; WAIT_FOR_LOCK=0
 for arg in "$@"; do
   case "$arg" in
@@ -65,7 +66,7 @@ notify() {
   fi
 }
 
-is_ipv4() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
+is_ip() { canonical_ip "$1" >/dev/null; }
 in_list() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 # 状态快照必须先完整写到同目录临时文件，再原子替换；菜单栏不会读到半截内容。
@@ -81,12 +82,18 @@ write_status() {
     echo "probe_epoch=$(date +%s)"
     echo "time=$(date '+%Y-%m-%d %H:%M:%S')"
     echo "consistent=$consistent"
+    echo "ipv4_state=$(family_state 4)"
+    echo "ipv6_state=$(family_state 6)"
+    echo "cn_error=${CN_ERROR:-}"
+    echo "intl_error=${INTL_ERROR:-}"
+    echo "gfw_error=${GFW_ERROR:-}"
     echo "probe_complete=$([[ -n "$cn" && "$cn" != "?" && -n "$intl" && "$intl" != "?" && -n "$gfw" && "$gfw" != "?" ]] && echo 1 || echo 0)"
     echo "last_confirmed_ip=${STABLE_IP:-?}"
     echo "cn=$cn"
     echo "intl=$intl"
     echo "gfw=$gfw"
     echo "google=$google"
+    echo "google_error=${GOOGLE_ERROR:-}"
     echo "gfwtz=$gfwtz"
     echo "region_state=${REGION_STATE:-unknown}"
     echo "region_last_success=${REGION_LAST_SUCCESS:-}"
@@ -203,7 +210,7 @@ load_probe_state() {
     local old
     old=$(cat "$STATE" 2>/dev/null)
     local old_ip="${old%%|*}" old_ok="${old##*|}"
-    if is_ipv4 "$old_ip"; then
+    if is_ip "$old_ip"; then
       STABLE_IP="$old_ip"
       STABLE_CONSISTENT="$old_ok"
     fi
@@ -213,22 +220,29 @@ load_probe_state() {
   [[ -n "$STABLE_TIMEZONE" ]] || STABLE_TIMEZONE="$SNAP_GFWTZ"
   # v4.4 以前没有独立的时区权威出口；可从已确认谷歌侧出口平滑迁移。
   if [[ -z "$TIMEZONE_IP" ]]; then
-    if is_ipv4 "$SNAP_GFW"; then TIMEZONE_IP="$SNAP_GFW"
-    elif is_ipv4 "$STABLE_IP"; then TIMEZONE_IP="$STABLE_IP"
+    if is_ip "$SNAP_GFW"; then TIMEZONE_IP="$SNAP_GFW"
+    elif is_ip "$STABLE_IP"; then TIMEZONE_IP="$STABLE_IP"
     fi
   fi
 }
 
-# 本轮结果与稳定基线分开：缺失不等于一致，任意两路不同立即展示分流。
-probe_consistency() {
-  local ip first="" count=0
+# 仅比较同一地址族。单个样本无法交叉验证，缺失时仍保留已知冲突。
+family_state() {
+  local family="$1" ip first="" count=0
   for ip in "${cn:-}" "${intl:-}" "${gfw:-}"; do
-    is_ipv4 "$ip" || continue
-    count=$((count + 1))
-    if [[ -n "$first" && "$ip" != "$first" ]]; then echo 0; return; fi
-    first="$ip"
+    [[ -n "$ip" && "$ip" != "?" ]] || continue
+    if [[ "$ip" == *:* ]]; then [[ "$family" == 6 ]] || continue
+    else [[ "$family" == 4 ]] || continue; fi
+    if [[ -n "$first" && "$ip" != "$first" ]]; then echo conflict; return; fi
+    first="$ip"; count=$((count+1))
   done
-  if [[ $count -eq 3 ]]; then echo 1; else echo unknown; fi
+  case "$count" in 0) echo none ;; 1) echo single ;; *) echo match ;; esac
+}
+
+probe_consistency() {
+  if [[ "$(family_state 4)" == conflict || "$(family_state 6)" == conflict ]]; then echo 0
+  elif [[ -n "$cn" && -n "$intl" && -n "$gfw" ]]; then echo 1
+  else echo unknown; fi
 }
 
 write_preserved_status() {
@@ -274,30 +288,47 @@ is_decimal() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
 normal_decimal() { is_decimal "$1" && printf '%s' "$1" || printf '0'; }
 sum_decimal() { awk -v a="$(normal_decimal "$1")" -v b="$(normal_decimal "$2")" 'BEGIN { printf "%.6f", a + b }'; }
 
-# 从一组 HTTPS 候选 URL 里取到第一个合法 IPv4，并返回该次 HTTPS/TCP 指标：
+# 从一组 HTTPS 候选 URL 里取到第一个合法 IP，并返回该次 HTTPS/TCP 指标：
 # IP|TCP connect|TLS|TTFB|累计 total|HTTP code。失败也返回累计耗时，便于趋势图反映真实波动。
 get_first_ip() {
   local url ip body_file metrics connect tls ttfb total code
-  local accumulated="0" last_code="000"
+  local accumulated="0" last_code="000" rc errors="" reason body
   for url in "$@"; do
     body_file=$(mktemp "$DATA_DIR/.https-probe.XXXXXX") || return 1
+    rc=0
     metrics=$($CURL -o "$body_file" \
       -w '%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{http_code}' \
-      "$url" 2>/dev/null) || true
+      "$url" 2>/dev/null) || rc=$?
     IFS='|' read -r connect tls ttfb total code <<<"$metrics"
     connect=$(normal_decimal "$connect"); tls=$(normal_decimal "$tls")
     ttfb=$(normal_decimal "$ttfb"); total=$(normal_decimal "$total")
     [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
     accumulated=$(sum_decimal "$accumulated" "$total")
     last_code="$code"
-    ip=$(grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' "$body_file" 2>/dev/null | head -1)
+    body=$(head -c 8192 "$body_file" | tr -d '\r')
     rm -f "$body_file" 2>/dev/null || true
-    if is_ipv4 "$ip" && [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+    case "$url" in
+      */cdn-cgi/trace) ip=$(printf '%s\n' "$body" | sed -n 's/^ip=//p') ;;
+      https://api.myip.com*) ip=$(printf '%s' "$body" | /usr/bin/plutil -extract ip raw -o - - 2>/dev/null) ;;
+      https://myip.ipip.net*) ip=$(printf '%s' "$body" | sed -nE 's/^当前 IP：[[:space:]]*([^[:space:]]+).*/\1/p') ;;
+      *) ip=$(printf '%s' "$body" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g') ;;
+    esac
+    if [[ $rc -eq 0 && "$code" =~ ^2[0-9][0-9]$ ]] && ip=$(canonical_ip "$ip"); then
       printf '%s|%s|%s|%s|%s|%s\n' "$ip" "$connect" "$tls" "$ttfb" "$accumulated" "$code"
       return 0
     fi
+    case "$rc" in
+      28) reason="请求超时" ;;
+      6) reason="域名解析失败" ;;
+      7) reason="连接失败" ;;
+      0) if [[ "$code" == 2?? ]]; then reason="地址解析失败"; else reason="HTTP $code"; fi ;;
+      22) reason="HTTP $code" ;;
+      *) reason="网络请求失败（curl $rc）" ;;
+    esac
+    local host="${url#https://}"
+    errors="${errors:+${errors}、}${host%%/*} ${reason}"
   done
-  printf '?|0|0|0|%s|%s\n' "$accumulated" "$last_code"
+  printf '?|0|0|0|%s|%s|%s\n' "$accumulated" "$last_code" "$errors"
   return 1
 }
 
@@ -325,28 +356,31 @@ ip_gfw() {
 
 # Google HTTPS 204 同时返回 TCP/TLS/TTFB/total/HTTP code；返回值表示线路是否可用。
 google_reachable() {
-  local metrics connect tls ttfb total code
+  local metrics connect tls ttfb total code rc=0
   metrics=$($CURL -o /dev/null \
     -w '%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{http_code}' \
-    "https://www.google.com/generate_204" 2>/dev/null) || true
+    "https://www.google.com/generate_204" 2>/dev/null) || rc=$?
   IFS='|' read -r connect tls ttfb total code <<<"$metrics"
   printf '%s|%s|%s|%s|%s\n' \
     "$(normal_decimal "$connect")" "$(normal_decimal "$tls")" \
     "$(normal_decimal "$ttfb")" "$(normal_decimal "$total")" "${code:-000}"
+  [[ $rc -eq 0 ]] || return "$rc"
   [[ "$code" == "204" || "$code" == "200" ]]
 }
 
 # 解析单路探测结果并写入统一指标变量；测试桩只返回 IP 时也保持兼容。
 run_ip_route() {
-  local prefix="$1" func="$2" payload="" rc=0 ip connect tls ttfb total code
+  local prefix="$1" func="$2" payload="" rc=0 ip connect tls ttfb total code error=""
   payload=$($func) || rc=$?
   if [[ "$payload" == *'|'* ]]; then
-    IFS='|' read -r ip connect tls ttfb total code <<<"$payload"
+    IFS='|' read -r ip connect tls ttfb total code error <<<"$payload"
   else
     ip="$payload"; connect=0; tls=0; ttfb=0; total=0; code=0
   fi
-  is_ipv4 "$ip" || ip=""
-  [[ $rc -eq 0 && -n "$ip" ]] || rc=1
+  if [[ $rc -ne 0 ]] || ! ip=$(canonical_ip "$ip"); then
+    rc=1; ip=""; error="${error:-未取得有效地址}"
+  fi
+  printf -v "${prefix}_ERROR" '%s' "$error"
   printf -v ROUTE_IP '%s' "$ip"
   printf -v "${prefix}_CONNECT_SECONDS" '%s' "$(normal_decimal "$connect")"
   printf -v "${prefix}_TLS_SECONDS" '%s' "$(normal_decimal "$tls")"
@@ -470,7 +504,7 @@ confirm_timezone_candidate() {
 # Claude/Google 路径连续两次确认，仍可更新建议；系统时区只在本次修复获确认时修改。
 sync_timezone_from_gfw() {
   local candidate_ip="$1" previous_ip="$TIMEZONE_IP" raw_timezone="" target_timezone="" country=""
-  is_ipv4 "$candidate_ip" || return 1
+  is_ip "$candidate_ip" || return 1
 
   if [[ -n "$previous_ip" && "$candidate_ip" != "$previous_ip" ]]; then
     if [[ "$PENDING_TIMEZONE_IP" == "$candidate_ip" ]]; then
@@ -548,6 +582,7 @@ handle_incomplete_probe() {
   write_probe_state
   write_preserved_status "$NETWORK_STATE" "$FAILURE_COUNT" 0 "$detail"
   record_history "failure" "${gfw:-${intl:-${STABLE_IP:-?}}}" 0
+  log "探测失败原因：国内 ${CN_ERROR:-正常}，国外 ${INTL_ERROR:-正常}，第三路 ${GFW_ERROR:-正常}"
   log "⏳ 出口探测接口波动：${missing}获取失败（连续 ${FAILURE_COUNT} 次），保留出口 ${STABLE_IP:-未知}"
   return 1
 }
@@ -583,7 +618,7 @@ confirm_or_commit_probe() {
 
   # 首次有效结果、稳定状态的常规刷新，或候选连续两次确认后，在这里正式提交。
   local previous_stable="$STABLE_IP" confirmed_change=0
-  if is_ipv4 "$previous_stable" && [[ "$previous_stable" != "$tz_ip" ]]; then confirmed_change=1; fi
+  if same_family "$previous_stable" "$tz_ip" && [[ "$previous_stable" != "$tz_ip" ]]; then confirmed_change=1; fi
   STABLE_IP="$tz_ip"
   STABLE_CONSISTENT="$consistent"
   FAILURE_COUNT=0; PENDING_KEY=""; PENDING_COUNT=0; NETWORK_STATE="ok"
@@ -608,16 +643,16 @@ confirm_or_commit_probe() {
     if [[ -n "$prev_state" && "$prev_state" != "$cur_state" ]]; then
       local prev_ip="${prev_state%%|*}" prev_ok="${prev_state##*|}"
       # 旧版本可能把获取失败写成 none；升级后的第一次成功只重建基线，不再补发 none -> IP。
-      if is_ipv4 "$prev_ip"; then
-        if [[ "$prev_ip" != "$tz_ip" ]]; then
+      if is_ip "$prev_ip"; then
+        if same_family "$prev_ip" "$tz_ip" && [[ "$prev_ip" != "$tz_ip" ]]; then
           log "🔔 出口 IP 变化: ${prev_ip} -> ${tz_ip}"
           notify "出口 IP 变化" "${prev_ip} → ${tz_ip}"
         fi
         if [[ "$prev_ok" != "$consistent" ]]; then
           if [[ "$consistent" == "1" ]]; then
-            notify "出口已恢复正常" "三路 IP 一致: ${tz_ip}"
+            notify "出口已恢复正常" "同协议出口未发现冲突"
           else
-            notify "⚠️ 出口 IP 异常" "三路不一致（疑似分流/泄漏）"
+            notify "⚠️ 出口 IP 异常" "同协议出口地址不一致"
           fi
         fi
       fi
@@ -655,6 +690,13 @@ main_locked() {
   GOOGLE_HTTP_CODE="$code"
   if [[ $google_rc -eq 0 ]]; then goog="可达"; GOOGLE_OK=1; else goog="不可达"; GOOGLE_OK=0; fi
 
+  case "$google_rc" in
+    0) GOOGLE_ERROR="" ;;
+    28) GOOGLE_ERROR="请求超时" ;;
+    6) GOOGLE_ERROR="域名解析失败" ;;
+    *) if [[ "$code" == 000 || "$code" == 0 ]]; then GOOGLE_ERROR="网络连接失败"; else GOOGLE_ERROR="HTTP $code"; fi ;;
+  esac
+
   PROBE_SECONDS=$(awk -v a="$CN_SECONDS" -v b="$INTL_SECONDS" -v c="$GFW_SECONDS" -v d="$GOOGLE_SECONDS" \
     'BEGIN { printf "%.6f", a + b + c + d }')
 
@@ -664,7 +706,7 @@ main_locked() {
   log "  Google 204: ${goog}（HTTPS total ${GOOGLE_SECONDS}s, TCP ${GOOGLE_CONNECT_SECONDS}s, TLS ${GOOGLE_TLS_SECONDS}s, TTFB ${GOOGLE_TTFB_SECONDS}s, HTTP ${GOOGLE_HTTP_CODE}）"
 
   # 时区校正只依赖真正访问 Claude/Google 的谷歌侧出口，不再被国内/国外辅助接口阻塞。
-  if is_ipv4 "$gfw"; then
+  if is_ip "$gfw"; then
     sync_timezone_from_gfw "$gfw" || true
   else
     REGION_STATE=unknown
@@ -678,12 +720,12 @@ main_locked() {
     return
   fi
 
-  local consistent=0
-  if [[ "$cn" == "$intl" && "$intl" == "$gfw" ]]; then
-    consistent=1
-    log "✅ 三路 IP 一致 (${intl})，是干净的真实出口 IP"
+  local consistent
+  consistent=$(probe_consistency)
+  if [[ "$consistent" == 1 ]]; then
+    log "同协议出口未发现冲突（IPv4 $(family_state 4)，IPv6 $(family_state 6)）"
   else
-    log "⚠️  三路 IP 不一致 —— 出口 IP 有问题（疑似分流/PAC/DNS泄漏）"
+    log "⚠️  同协议出口地址不一致"
   fi
 
   confirm_or_commit_probe "$gfw" "$consistent"

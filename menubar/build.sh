@@ -11,16 +11,11 @@ APP_VERSION=$(tr -d '[:space:]' <../VERSION)
 
 # 不指定 -target 时，swiftc 会把二进制的 minos 标成构建机当前系统版本，
 # 装到更低版本的 macOS 上 dyld 直接拒绝启动——Info.plist 里写的 12.0 不起作用。
-# 同理不 lipo 就只有构建机那一种架构，Intel Mac 打不开。
 DEPLOY_TARGET=12.0
 
-echo "编译 Swift (arm64 + x86_64, macOS $DEPLOY_TARGET+) ..."
-for arch in arm64 x86_64; do
-    swiftc StatusApp.swift -o "$BIN-$arch" -target "$arch-apple-macos$DEPLOY_TARGET" \
-        -framework Cocoa -framework WebKit -O
-done
-lipo -create "$BIN-arm64" "$BIN-x86_64" -output "$BIN"
-rm -f "$BIN-arm64" "$BIN-x86_64"
+echo "编译 Swift (arm64, macOS $DEPLOY_TARGET+) ..."
+swiftc StatusApp.swift -o "$BIN" -target "arm64-apple-macos$DEPLOY_TARGET" \
+    -framework Cocoa -framework WebKit -O
 
 echo "组装 .app 包 ..."
 rm -rf "$APP"
@@ -32,6 +27,7 @@ cp ../cc-network.sh "$APP/Contents/Resources/cc-network.sh"
 chmod +x "$APP/Contents/Resources/cc-network.sh"
 cp ../cc-check.sh "$APP/Contents/Resources/cc-check.sh"
 chmod +x "$APP/Contents/Resources/cc-check.sh"
+cp ../cc-ip.sh "$APP/Contents/Resources/cc-ip.sh"
 cp ../cc-consent.sh "$APP/Contents/Resources/cc-consent.sh"
 cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 

@@ -31,6 +31,7 @@ TMP="${TMPDIR:-/tmp}/cc.$$"; mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 
 source "$SELF_DIR/cc-consent.sh"
+source "$SELF_DIR/cc-ip.sh"
 MODE="report"; DO_FIX=0; FIX_LOCALE=0; REPAIR_CONFIRMED=0; FORCE_REFRESH=0
 for arg in "$@"; do
   case "$arg" in
@@ -260,13 +261,18 @@ refresh_base() {
     CONSISTENT=unknown; GFW_IP="?"; INTL_IP="?"; CN_IP="?"; GFW_TZ=""; NETWORK_STATE=stale
   fi
   : "${INTL_IP:=?}" "${GFW_IP:=?}" "${CN_IP:=?}" "${SYS_TZ:=?}" "${GFW_TZ:=}" "${CONSISTENT:=unknown}"
+  # 地区仍由第三路确认。IPv4 情报和 WebRTC 优先使用本轮 IPv4 样本。
   PROBE_IP="$GFW_IP"; [[ "$PROBE_IP" == "?" ]] && PROBE_IP="$INTL_IP"
+  local addr
+  for addr in "$GFW_IP" "$INTL_IP" "$CN_IP"; do
+    if [[ "$addr" == *.* && "$addr" != *:* ]]; then PROBE_IP="$addr"; break; fi
+  done
 }
 
 # ── 采集: 并行发网络请求(串行会拖到 60 秒以上) ──────────────────
 fetch_all() {
   local ip="$PROBE_IP"
-  ( [[ "$ip" != "?" ]] && $CURL "http://ip-api.com/json/${ip}?fields=status,country,countryCode,region,city,isp,org,as,asname,proxy,hosting" >"$TMP/ipapi" 2>/dev/null ) &
+  ( [[ "$ip" != "?" && "$ip" != *:* ]] && $CURL "http://ip-api.com/json/${ip}?fields=status,country,countryCode,region,city,isp,org,as,asname,proxy,hosting" >"$TMP/ipapi" 2>/dev/null ) &
   ( [[ "$ip" != "?" ]] && $CURL "https://ipinfo.io/${ip}/json" >"$TMP/ipinfo" 2>/dev/null ) &
   ( [[ "$ip" != "?" ]] && $CURL "https://ipwho.is/${ip}" >"$TMP/ipwho" 2>/dev/null ) &
   ( [[ "$ip" != "?" ]] && $CURL "https://api.ip.sb/geoip/${ip}" >"$TMP/ipsb" 2>/dev/null ) &
@@ -307,7 +313,7 @@ ip_v6() {
   local_addrs=$(local_ipv6_addrs)
   for url in "https://api6.ipify.org" "https://ipv6.icanhazip.com"; do
     ip=$($CURL -6 --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    if is_ipv6 "$ip"; then
+    if ip=$(canonical_ip "$ip") && is_ipv6 "$ip"; then
       if grep -qxF "$ip" <<<"$local_addrs"; then echo "ok|$ip|local"; else echo "ok|$ip|upstream"; fi
       return 0
     fi
@@ -376,7 +382,7 @@ parse_net() {
   if [[ -s "$TMP/cftrace" ]]; then
     CF_COLO=$(grep '^colo=' "$TMP/cftrace" | cut -d= -f2)
     CF_LOC=$(grep '^loc='  "$TMP/cftrace" | cut -d= -f2)
-    CF_IP=$(grep '^ip='    "$TMP/cftrace" | cut -d= -f2)
+    CF_IP=$(canonical_ip "$(sed -n 's/^ip=//p' "$TMP/cftrace")") || CF_IP=""
     CF_WARP=$(grep '^warp=' "$TMP/cftrace" | cut -d= -f2)
   fi
   API_CODE=$(cat "$TMP/apicode" 2>/dev/null); API_CODE="${API_CODE:-000}"
@@ -462,7 +468,13 @@ parse_stability() {
     # 新历史的第 5 字段只在连续确认后的真实 IP 变化时为 1；接口失败和恢复复核均为 0。
     local since_epoch
     since_epoch=$(( $(date +%s) - 86400 ))
-    IP_CHANGES=$(awk -F'|' -v since="$since_epoch" '$1 >= since && $5 == 1 {n++} END {print n+0}'       "$NETWORK_HISTORY" 2>/dev/null)
+    IP_CHANGES=$(awk -F'|' -v since="$since_epoch" '
+      $1 >= since && ($3 == "stable" || $3 == "inconsistent") {
+        family = index($4, ":") ? 6 : 4
+        if ($5 == 1 && (!previous || previous == family)) n++
+        previous = family
+      }
+      END {print n+0}' "$NETWORK_HISTORY" 2>/dev/null)
   elif [[ -f "$LOG" ]]; then
     # 仅给尚未生成 network_history 的老安装保留兼容回退。
     local since
@@ -641,6 +653,8 @@ compute_score() {
     sig 出口 "IPv6 出口" 3 100 "无 IPv6 出口(无泄漏面)"
   elif [[ "$v6_status" == "failed" ]]; then
     sig 出口 "IPv6 出口" 3 70 "探测未完成" "本机有 IPv6 地址，但 IPv6 出口探测未完成，暂时无法确认是否泄漏" "稍后重新体检"
+  elif [[ "$PROBE_IP" == *:* ]]; then
+    sig 出口 "IPv6 出口" 3 50 "缺少 IPv4 地区样本"
   elif [[ -z "$IPV6_CC" || -z "$COUNTRY" ]]; then
     sig 出口 "IPv6 出口" 3 60 "${IPV6:0:20}… 归属未知" "IPv6 出口存在但查不到归属"
   elif [[ "$IPV6_CC" == "$COUNTRY" ]]; then
@@ -686,27 +700,29 @@ compute_score() {
     sig 质量 "边缘机房匹配" 3 50 "${CF_COLO:-未知}"
   fi
 
-  # Cloudflare 看到的来源 IP 应与三路检测拿到的一致，否则中间还有一层出口
-  if [[ -n "$CF_IP" && "$PROBE_IP" != "?" ]]; then
-    if [[ "$CF_IP" == "$PROBE_IP" ]]; then
-      sig 质量 "出口链路单一" 3 100 "$CF_IP"
-    else
-      sig 质量 "出口链路单一" 3 0 "$CF_IP ≠ $PROBE_IP" \
-        "Cloudflare 看到的来源 ${CF_IP} 与检测到的出口 ${PROBE_IP} 不同，链路上还有一层代理" "统一走同一出口，避免多层嵌套代理"
-    fi
+  # 优先用独立的同族探针交叉验证，不能由 IPv4 与 IPv6 不同推断多层代理。
+  local reference="" addr
+  for addr in "$PROBE_IP" "${IPV6:-}" "${GFW_IP:-}" "$INTL_IP" "$CN_IP"; do
+    if same_family "$CF_IP" "$addr"; then reference="$addr"; break; fi
+  done
+  if [[ -z "$reference" ]]; then
+    sig 质量 "同协议出口比对" 3 50 "缺少同协议样本"
+  elif [[ "$CF_IP" == "$reference" ]]; then
+    sig 质量 "同协议出口比对" 3 100 "$CF_IP"
   else
-    sig 质量 "出口链路单一" 3 50 "数据不足"
+    sig 质量 "同协议出口比对" 3 0 "$CF_IP ≠ $reference" \
+      "Cloudflare 与同协议出口地址不同（$CF_IP ≠ ${reference}）" "检查同协议出口是否发生变化"
   fi
 
   # ── C. 地区画像一致性 (18) ──
   if [[ "$CONSISTENT" == "1" ]]; then
-    sig 画像 "三路出口一致" 6 100 "$PROBE_IP"
+    sig 画像 "三路同协议比对" 6 100 "同协议地址未发现冲突"
   elif [[ "$CONSISTENT" == "unknown" ]]; then
-    sig 画像 "三路出口一致" 6 0 "检测未完成，无法确认一致性" \
+    sig 画像 "三路同协议比对" 6 0 "检测未完成，无法确认一致性" \
       "三路出口检测未完成或结果已过期" "等待重新检测；检查超时探针及代理线路"
   else
-    sig 画像 "三路出口一致" 6 30 "不一致" \
-      "三路出口 IP 不一致(分流/PAC/DNS 泄漏)，账号画像会在多地区间跳变" "代理切全局模式，让国内/国外/谷歌三路走同一出口"
+    sig 画像 "三路同协议比对" 6 30 "不一致" \
+      "同协议探针返回了不同的出口地址" "代理切全局模式，让国内/国外/谷歌三路走同一出口"
   fi
 
   if [[ -n "$GFW_TZ" && "$GFW_TZ" == "$SYS_TZ" ]]; then
@@ -858,7 +874,9 @@ compute_score() {
       ok)
         if [[ -z "$BR_RTC" ]]; then
           sig 浏览器 "WebRTC 出口" 6 70 "已完成但没有公网候选数据"
-        elif [[ "$BR_RTC" == *"$PROBE_IP"* ]]; then
+        elif [[ "$PROBE_IP" == *:* || "$PROBE_IP" == "?" ]]; then
+          sig 浏览器 "WebRTC 出口" 6 70 "缺少 IPv4 出口样本"
+        elif [[ ",$BR_RTC," == *",$PROBE_IP,"* ]]; then
           sig 浏览器 "WebRTC 出口" 6 100 "$BR_RTC = 出口"
         else
           local leak_n leak_cc
@@ -973,7 +991,7 @@ compute_score() {
   # 关键项一票否决: 这几项任一不满分，总分再高也不能算"可用"。
   # 90 分可能是"丢了 10 分轻微项(浏览器语言/Intl/渲染)"，也可能是
   # "WebRTC 泄漏 6 分 + 时区不符 5 分" —— 后者真实出口已经暴露，风险天差地别。
-  local CRITICAL="|出口国家|Anthropic API 可达|系统时区匹配出口|WebRTC 出口|IPv6 出口|三路出口一致|"
+  local CRITICAL="|出口国家|Anthropic API 可达|系统时区匹配出口|WebRTC 出口|IPv6 出口|三路同协议比对|"
   local crit_fail="" row cg cl cw cp cv
   for row in "${SIGNALS[@]}"; do
     IFS='~' read -r cg cl cw cp cv <<<"$row"
@@ -998,7 +1016,7 @@ compute_score() {
     GRADE="待确认"; VERDICT="三路出口检测未完成或已过期，无法确认当前一致性"
   elif [[ "$CONSISTENT" != "1" ]]; then
     GRADE="风险"
-    VERDICT="出口 IP 分流(${CN_IP} / ${INTL_IP})，画像跳变，不建议使用"
+    VERDICT="同协议出口 IP 分流（${CN_IP} / ${INTL_IP} / ${GFW_IP:-?}），请核对线路"
   # 档位措辞按二元标准: 只有绿档说"可用"，其余一律明说"不建议使用" ——
   # 原来 83 分显示"良好"，和橙色图标、"不建议使用"的通知自相矛盾。
   elif [[ $SCORE -ge 90 && -z "$crit_fail" ]]; then GRADE="优秀"; VERDICT="环境适合运行 Claude"
@@ -1028,8 +1046,8 @@ gain_hint() {
                            && echo "换 ASN 归属一致的住宅节点" \
                            || echo "换住宅 / 家宽节点" ;;
     "边缘机房匹配")      echo "换归属真实的节点" ;;
-    "出口链路单一")      echo "别叠多层代理" ;;
-    "三路出口一致")      echo "代理切全局模式" ;;
+    "同协议出口比对")    echo "复查同协议出口" ;;
+    "三路同协议比对")      echo "代理切全局模式" ;;
     "系统时区匹配出口")  echo "点「一键修复」" ;;
     "时区偏移自洽")      echo "清掉 TZ 变量后重开终端" ;;
     "系统区域匹配出口")
@@ -1131,15 +1149,19 @@ fix_dns_servers() {
   fi
   # 备份原设置，方便撤销
   local bak="$DATA_DIR/dns_backup"
-  networksetup -getdnsservers "$svc" 2>/dev/null | tr '\n' ' ' >"$bak"
-  if cc_admin /usr/sbin/networksetup -setdnsservers "$svc" $ok >/dev/null 2>&1; then
+  /usr/sbin/networksetup -getdnsservers "$svc" 2>/dev/null | tr '\n' ' ' >"$bak"
+  # 当前账户能直接修改时无需额外提权，成功以系统读回的值为准。
+  if { /usr/sbin/networksetup -setdnsservers "$svc" "$ok" >/dev/null 2>&1 &&
+       [[ "$(/usr/sbin/networksetup -getdnsservers "$svc" 2>/dev/null)" == "$ok" ]]; } ||
+     { cc_admin /usr/sbin/networksetup -setdnsservers "$svc" "$ok" >/dev/null 2>&1 &&
+       [[ "$(/usr/sbin/networksetup -getdnsservers "$svc" 2>/dev/null)" == "$ok" ]]; }; then
     dscacheutil -flushcache 2>/dev/null
     echo "  ✅ 已把 $svc 的 DNS 改为: $ok"
     echo "     撤销: sudo networksetup -setdnsservers \"$svc\" empty   (原值见 $bak)"
     log "fix: DNS $svc -> $ok"
     return 0
   fi
-  echo "  ⚠️  改 DNS 需要授权，请重新确认修复并完成系统授权"
+  echo "  ⚠️  DNS 修改未生效，请检查系统授权或网络服务的 DNS 设置"
   NEED_SUDO=1
   return 1
 }

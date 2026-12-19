@@ -17,6 +17,7 @@ ln -s /Applications "$STAGE/Applications"          # 方便拖拽安装
 # 顺带附一份说明
 cat >"$STAGE/使用说明.txt" <<'TXT'
 Claude CoastClear（App 名 cc）
+适用于搭载 Apple 芯片的 Mac，需 macOS 12 或更高版本。
 
 安装: 把 cc.app 拖到 Applications 文件夹。
 
