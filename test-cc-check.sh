@@ -239,7 +239,7 @@ cat >"$TMP/ipapi" <<'JSON'
 {"status":"success","country":"United States","countryCode":"us","city":"Los Angeles","isp":"ISP A","org":"Org A","as":"AS1","hosting":false,"proxy":false}
 JSON
 cat >"$TMP/ipinfo" <<'JSON'
-{"country":"US","org":"Org B"}
+{"country":"US","org":"Org B","city":"San José"}
 JSON
 cat >"$TMP/ipwho" <<'JSON'
 {"success":true,"country_code":"Us","latitude":34.0522,"longitude":-118.2437,"connection":{"org":"Org C"}}
@@ -252,6 +252,7 @@ parse_net
 check "解析四家来源" "$INTEL_SOURCES" "ip-api:US,ipinfo:US,ipwho:US,ip.sb:US"
 check "有效来源数" "$INTEL_COUNT" 4
 check "主国家码规范化" "$COUNTRY" US
+check "优先沿用主来源城市" "$CITY" "Los Angeles"
 check "解析经纬度" "$LATITUDE,$LONGITUDE" "34.0522,-118.2437"
 
 # 删除主来源后，回退的显示值不能再充当一票。
@@ -259,6 +260,7 @@ check "解析经纬度" "$LATITUDE,$LONGITUDE" "34.0522,-118.2437"
 SYS_LOCALE=zh_TW; LOCALE_CC=TW
 parse_net; compute_score
 check "单源回退仅显示归属，不能确认区域" "$COUNTRY/$INTEL_COUNT/$COUNTRY_CONFIRMED/$FIXABLE_LOCALE" US/1/0/
+check "回退城市保留接口原文" "$CITY" "San José"
 check "单源只计一次" "$(printf '%s\n' "${SIGNALS[@]}" | grep -c '多源情报一致~3~1~仅 1/4')" 1
 printf '%s\n' '{"country_code":"US"}' >"$TMP/ipsb"
 parse_net; compute_score

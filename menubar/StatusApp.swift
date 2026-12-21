@@ -38,6 +38,32 @@ func currentRegionTitle(_ status: [String: String], now: TimeInterval = Date().t
     return timezone.split(separator: "/").last.map { $0.replacingOccurrences(of: "_", with: " ") } ?? "地区待确认"
 }
 
+// 探针已规范化 IP。只按完整地址共享城市，不从时区、节点名或 Cloudflare 机房推断。
+final class ExitCityCache {
+    private let cities = NSCache<NSString, NSString>()
+
+    init() { cities.countLimit = 64 }
+
+    func update(network: [String: String], check: [String: String]) {
+        func save(_ ip: String?, _ value: String?) {
+            guard let ip, !ip.isEmpty, ip != "?",
+                  let city = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !city.isEmpty, city != "?", city.count <= 80,
+                  city.rangeOfCharacter(from: .controlCharacters) == nil else { return }
+            cities.setObject(city as NSString, forKey: ip as NSString)
+        }
+        save(check["ip"], check["city"])
+        save(network["gfw"], network["gfw_city"])
+        save(network["cn"], network["cn_city"])
+    }
+
+    func label(_ ip: String?) -> String {
+        guard let ip, !ip.isEmpty, ip != "?" else { return "?" }
+        guard let city = cities.object(forKey: ip as NSString) else { return ip }
+        return "\(ip)（\(city)）"
+    }
+}
+
 // IPv6 出口只展示 cc-check 写入的地址、归属和来源；旧版状态文件没有来源字段时提示重新体检。
 func ipv6Summary(_ c: [String: String]) -> String {
     switch c["ipv6status"] ?? "" {
@@ -58,6 +84,7 @@ func ipv6Summary(_ c: [String: String]) -> String {
 
 // 单条评分复核只补测一次；计时与任务状态独立于出口 IP 是否变化。
 struct ScoreReviewRetry {
+    static let delay: TimeInterval = 60
     private(set) var key = ""
     var attemptedKey = ""
     private(set) var observedAt: TimeInterval = 0
@@ -75,8 +102,14 @@ struct ScoreReviewRetry {
         observedAt = min(now, format.date(from: record["time"] ?? "")?.timeIntervalSince1970 ?? now)
     }
 
+    var retryAt: TimeInterval? {
+        guard !key.isEmpty, runningKey == nil, key != attemptedKey else { return nil }
+        return observedAt + Self.delay
+    }
+
     func shouldRetry(now: TimeInterval, busy: Bool) -> Bool {
-        !key.isEmpty && runningKey == nil && key != attemptedKey && now - observedAt >= 30 && !busy
+        guard !busy, let retryAt else { return false }
+        return now >= retryAt
     }
 
     mutating func begin(now: TimeInterval) {
@@ -88,21 +121,29 @@ struct ScoreReviewRetry {
     func label(now: TimeInterval) -> String? {
         guard !key.isEmpty else { return nil }
         if runningKey == key { return now - startedAt <= 300 ? "复核中" : "复核未完成" }
-        if attemptedKey == key || now - observedAt > 300 { return "复核未完成" }
+        if attemptedKey == key { return "复核未完成" }
         return "待复核"
     }
 }
 
 enum NetworkRoute: CaseIterable {
-    case cn, intl, gfw, google
+    case cn, intl, gfw, google, gemini
 
     var title: String {
         switch self {
         case .cn: return "国内"
         case .intl: return "国外"
-        case .gfw: return "谷歌侧"
+        case .gfw: return "Cloudflare"
         case .google: return "Google"
+        case .gemini: return "Gemini"
         }
+    }
+
+    private static let geminiColor = NSColor(name: nil) { appearance in
+        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+            return NSColor(srgbRed: 1, green: 230.0 / 255, blue: 0, alpha: 1) // #FFE600
+        }
+        return NSColor(srgbRed: 168.0 / 255, green: 120.0 / 255, blue: 0, alpha: 1) // #A87800
     }
 
     var color: NSColor {
@@ -111,6 +152,7 @@ enum NetworkRoute: CaseIterable {
         case .intl: return .systemTeal
         case .gfw: return .systemPurple
         case .google: return .systemGreen
+        case .gemini: return Self.geminiColor
         }
     }
 }
@@ -138,34 +180,51 @@ struct NetworkHistoryPoint {
     let intl: HTTPSRouteSample
     let gfw: HTTPSRouteSample
     let google: HTTPSRouteSample
+    let gemini: HTTPSRouteSample?
 
-    func sample(for route: NetworkRoute) -> HTTPSRouteSample {
+    func sample(for route: NetworkRoute) -> HTTPSRouteSample? {
         switch route {
         case .cn: return cn
         case .intl: return intl
         case .gfw: return gfw
         case .google: return google
+        case .gemini: return gemini
         }
     }
-
-    func seconds(for route: NetworkRoute) -> Double { sample(for: route).totalSeconds }
-    func succeeded(_ route: NetworkRoute) -> Bool { sample(for: route).succeeded }
 }
 
-// NSMenu 没有原生图表控件，用一个只读 NSView 画四路小趋势图。
-// 每一路独立折线，能直接看出是国内、国外、谷歌侧还是 Google 连通性在失败。
+// 升级前的记录没有 Gemini 样本，菜单和报告都只统计实际检测过的轮次。
+struct RouteStatistics {
+    let samples: [HTTPSRouteSample]
+    let successes: [HTTPSRouteSample]
+    let average: Double
+    let jitter: Double
+    var failures: Int { samples.count - successes.count }
+    var rate: Int { samples.isEmpty ? 0 : Int((Double(successes.count) * 100 / Double(samples.count)).rounded()) }
+
+    init(_ route: NetworkRoute, history: [NetworkHistoryPoint]) {
+        samples = history.compactMap { $0.sample(for: route) }
+        successes = samples.filter(\.succeeded)
+        let totals = successes.map(\.totalSeconds)
+        average = totals.isEmpty ? 0 : totals.reduce(0, +) / Double(totals.count)
+        let deltas = zip(totals.dropFirst(), totals).map { abs($0 - $1) }
+        jitter = deltas.isEmpty ? 0 : deltas.reduce(0, +) / Double(deltas.count)
+    }
+}
+
+// 每一路单独缩放，未采集的点留空。
 final class NetworkHistoryView: NSView {
     private let points: [NetworkHistoryPoint]
     private var hoverIndex: Int?
     private var hoverTrackingArea: NSTrackingArea?
-    private let chartLeft: CGFloat = 54
+    private let chartLeft: CGFloat = 70
     private let chartRight: CGFloat = 10
     private let chartTop: CGFloat = 24
     private let chartRowHeight: CGFloat = 18.5
 
     init(points: [NetworkHistoryPoint]) {
         self.points = points
-        super.init(frame: NSRect(origin: .zero, size: NSSize(width: 430, height: 138)))
+        super.init(frame: NSRect(origin: .zero, size: NSSize(width: 460, height: 158)))
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(accessibilitySummary())
@@ -178,7 +237,7 @@ final class NetworkHistoryView: NSView {
     private func accessibilitySummary() -> String {
         guard !points.isEmpty else { return "网络波动图，暂无历史数据" }
         let routeText = NetworkRoute.allCases.map { route in
-            let failures = points.filter { !$0.succeeded(route) }.count
+            let failures = points.filter { $0.sample(for: route)?.succeeded == false }.count
             return "\(route.title)失败\(failures)次"
         }.joined(separator: "，")
         let changes = points.filter(\.ipChanged).count
@@ -198,8 +257,9 @@ final class NetworkHistoryView: NSView {
     }
 
     private func durationText(_ point: NetworkHistoryPoint, route: NetworkRoute) -> String {
-        guard point.succeeded(route) else { return "失败" }
-        let seconds = point.seconds(for: route)
+        guard let sample = point.sample(for: route) else { return "—" }
+        guard sample.succeeded else { return "失败" }
+        let seconds = sample.totalSeconds
         return seconds < 1 ? "\(Int((seconds * 1000).rounded()))ms" : String(format: "%.2fs", seconds)
     }
 
@@ -253,7 +313,7 @@ final class NetworkHistoryView: NSView {
         }
 
 
-        // 已确认的换 IP 用贯穿四路的红线标记，和单路接口失败区分开。
+        // 已确认的换 IP 用贯穿各路的红线标记，和单路接口失败区分开。
         NSColor.systemRed.withAlphaComponent(0.55).setStroke()
         for (index, point) in points.enumerated() where point.ipChanged {
             let x = xPosition(index)
@@ -276,7 +336,7 @@ final class NetworkHistoryView: NSView {
 
             drawText(route.title, at: NSPoint(x: 8, y: rowTop + 3), font: labelFont, color: route.color)
 
-            let successfulDurations = points.filter { $0.succeeded(route) }.map { max(0.01, $0.seconds(for: route)) }.sorted()
+            let successfulDurations = points.compactMap { $0.sample(for: route) }.filter(\.succeeded).map { max(0.01, $0.totalSeconds) }.sorted()
             let percentileIndex = max(0, Int(Double(max(0, successfulDurations.count - 1)) * 0.95))
             let p95 = successfulDurations.isEmpty ? 0.1 : successfulDurations[percentileIndex]
             let maxScale = max(0.1, p95 * 1.25)
@@ -286,8 +346,9 @@ final class NetworkHistoryView: NSView {
 
             for (index, point) in points.enumerated() {
                 let x = xPosition(index)
-                if point.succeeded(route) {
-                    let value = min(maxScale, max(0.01, point.seconds(for: route)))
+                guard let sample = point.sample(for: route) else { previousSucceeded = false; continue }
+                if sample.succeeded {
+                    let value = min(maxScale, max(0.01, sample.totalSeconds))
                     let y = rowBottom - CGFloat(value / maxScale) * amplitude
                     if previousSucceeded { path.line(to: NSPoint(x: x, y: y)) }
                     else { path.move(to: NSPoint(x: x, y: y)) }
@@ -359,13 +420,30 @@ enum SafetyTier: String {
     }
 }
 
-// 只记录已完成的出口。忙时保留基线，空闲后从最新网络快照决定是否补测。
+// 冷却期内不排队保存中间出口。每次只比较最新完整快照和上次实际体检的出口。
 struct ExitCheckSchedule {
+    static let cooldown: TimeInterval = 20 * 60
     var lastCompletedExit = ""
     private var retryAfter = Date.distantPast
+    private(set) var lastAutomaticStart: Date
 
-    func shouldStart(_ snapshot: [String: String], busy: Bool, now: Date = Date()) -> Bool {
-        guard !busy, now >= retryAfter, snapshot["network"] == "ok", snapshot["probe_complete"] == "1",
+    init(lastAutomaticStart: Date = .distantPast) {
+        self.lastAutomaticStart = lastAutomaticStart
+    }
+
+    func remaining(at now: Date = Date()) -> TimeInterval {
+        let elapsed = now.timeIntervalSince(lastAutomaticStart)
+        // 系统时钟向后调整时，不让未来的时间戳长期阻止检测。
+        return elapsed < 0 ? 0 : max(0, Self.cooldown - elapsed)
+    }
+
+    mutating func beginAutomatic(at now: Date) {
+        lastAutomaticStart = now
+    }
+
+    func shouldStart(_ snapshot: [String: String], busy: Bool, now: Date) -> Bool {
+        guard !busy, remaining(at: now) == 0, now >= retryAfter,
+              snapshot["network"] == "ok", snapshot["probe_complete"] == "1",
               let stamp = Double(snapshot["probe_epoch"] ?? ""),
               (0...300).contains(now.timeIntervalSince1970 - stamp) else { return false }
         return exitKey(snapshot) != lastCompletedExit
@@ -383,12 +461,17 @@ struct ExitCheckSchedule {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let exitCities = ExitCityCache()
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var uiTimer: Timer?
     var scanTimer: Timer?
+    private var reviewTimer: Timer?
     var scanProcess: Process?   // 同一时间只允许一个出口检测，避免旧结果覆盖新结果
     var scoreReview = ScoreReviewRetry(attemptedKey: UserDefaults.standard.string(forKey: "scoreReviewAttemptedKey") ?? "")
-    var exitSchedule = ExitCheckSchedule()
+    private static let automaticStartKey = "lastAutomaticCheckStart"
+    var exitSchedule = ExitCheckSchedule(lastAutomaticStart:
+        UserDefaults.standard.object(forKey: AppDelegate.automaticStartKey) as? Date ?? .distantPast)
+    private var automaticCheckRunning = false
     // 已发布的报告可继续被浏览器读取，不占用下一次检测。
     var publishedReports: [UUID: BrowserBridge] = [:]
     var probe: BrowserProbe?
@@ -407,9 +490,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.behavior = .removalAllowed
         // 遗留复核优先复用已有浏览器数据，不因启动而重新打开浏览器。
         if readStatus(claudeProbeStatePath)["state"] == "verifying" {
-            exitSchedule.lastCompletedExit = exitKey(readStatus(claudeStatusPath))
+            exitSchedule.lastCompletedExit = exitKey(readStatus(baseDir + "/claude_status_candidate"))
         }
-        notify("cc已启动", "图标在屏幕右上角菜单栏 🌐，点击查看出口IP与时区")
         runScript(["--check"], isScan: true) // 启动即检测一次
         refresh()
         // 每 30 秒读快照刷新显示
@@ -504,29 +586,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let quality: [String: Any]
         if let latest = history.last {
             func route(_ value: NetworkRoute) -> [String: Any] {
-                let sample = latest.sample(for: value)
-                let successes = history.filter { $0.succeeded(value) }
-                let totals = successes.map { $0.seconds(for: value) }
-                let average = totals.isEmpty ? 0 : totals.reduce(0, +) / Double(totals.count)
-                let deltas = zip(totals.dropFirst(), totals).map { abs($0 - $1) }
-                let jitter = deltas.isEmpty ? 0 : deltas.reduce(0, +) / Double(deltas.count)
+                guard let sample = latest.sample(for: value) else { return [:] }
+                let stats = RouteStatistics(value, history: history)
                 return [
+                    "samples": stats.samples.count,
                     "ok": sample.succeeded,
                     "http": sample.httpCode,
                     "total": sample.totalSeconds,
                     "connect": sample.connectSeconds,
                     "tls": sample.tlsSeconds,
                     "ttfb": sample.ttfbSeconds,
-                    "successRate": history.isEmpty ? 0 : Int((Double(successes.count) * 100 / Double(history.count)).rounded()),
-                    "failures": history.count - successes.count,
-                    "average": average,
-                    "jitter": jitter,
+                    "successRate": stats.rate,
+                    "failures": stats.failures,
+                    "average": stats.average,
+                    "jitter": stats.jitter,
                 ]
             }
             quality = [
                 "samples": history.count,
                 "ipChanges": history.filter(\.ipChanged).count,
-                "cn": route(.cn), "intl": route(.intl), "gfw": route(.gfw), "google": route(.google),
+                "cn": route(.cn), "intl": route(.intl), "gfw": route(.gfw), "google": route(.google), "gemini": route(.gemini),
             ]
         } else {
             quality = ["samples": 0, "ipChanges": 0]
@@ -548,6 +627,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func readNetworkHistory() -> [NetworkHistoryPoint] {
         guard let txt = try? String(contentsOfFile: networkHistoryPath, encoding: .utf8) else { return [] }
+        return Self.parseNetworkHistory(txt)
+    }
+
+    static func parseNetworkHistory(_ txt: String) -> [NetworkHistoryPoint] {
         let now = Date().timeIntervalSince1970
         let cutoff = now - 24 * 3600
         var previousIPv6: Bool?
@@ -575,6 +658,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  ttfbSeconds: number(index + 2), httpCode: code(index + 3))
             }
 
+            let gemini: HTTPSRouteSample?
+            if f.count >= 35, let seconds = Double(f[29]), let ok = Int(f[30]), ok == 0 || ok == 1 {
+                gemini = sample(total: seconds, ok: ok, metricsAt: 31)
+            } else {
+                gemini = nil
+            }
             let confirmed = f[2] == "stable" || f[2] == "inconsistent"
             let isIPv6 = f[3].contains(":")
             let changed = confirmed && f[4] == "1" && (previousIPv6 == nil || previousIPv6 == isIPv6)
@@ -584,7 +673,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        cn: sample(total: cnSeconds, ok: cnOK, metricsAt: 13),
                                        intl: sample(total: intlSeconds, ok: intlOK, metricsAt: 17),
                                        gfw: sample(total: gfwSeconds, ok: gfwOK, metricsAt: 21),
-                                       google: sample(total: googleSeconds, ok: googleOK, metricsAt: 25))
+                                       google: sample(total: googleSeconds, ok: googleOK, metricsAt: 25),
+                                       gemini: gemini)
         }.sorted { $0.timestamp < $1.timestamp }
     }
 
@@ -604,7 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 光看 IP 一致但分数掉到 60 分，图标还是绿的，等于没提醒。
         let cs = readStatus(claudeStatusPath)
         let cps = readStatus(claudeProbeStatePath)
-        scoreReview.observe(cps, now: Date().timeIntervalSince1970)
+        observeScoreReview(cps)
         let claudeScore = Int(cs["score"] ?? "") ?? -1
         let tier = SafetyTier.evaluate(s, cs, cps)
         alertIfUnsafe(tier, score: claudeScore, verdict: cs["verdict"] ?? "")
@@ -667,7 +757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             networkLine = "探测状态: 三路已完成"
         }
         menu.addItem(disabled(networkLine))
-        for (key, label) in [("cn", "国内"), ("intl", "国外"), ("gfw", "第三路"), ("google", "Google 204")] {
+        for (key, label) in [("cn", "国内"), ("intl", "国外"), ("gfw", "Cloudflare"), ("google", "Google 204"), ("gemini", "Gemini")] {
             if let reason = s[key + "_error"], !reason.isEmpty {
                 menu.addItem(disabled("\(label) · \(reason)"))
             }
@@ -679,7 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if let latest = history.last {
-            let failedRoutes = NetworkRoute.allCases.filter { !latest.succeeded($0) }.map(\.title)
+            let failedRoutes = NetworkRoute.allCases.filter { latest.sample(for: $0)?.succeeded == false }.map(\.title)
             if !failedRoutes.isEmpty {
                 menu.addItem(disabled("波动位置: \(failedRoutes.joined(separator: "、"))"))
             } else if latest.result == "inconsistent" {
@@ -691,9 +781,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(networkHistoryMenuItem(history))
         menu.addItem(.separator())
-        menu.addItem(disabled("国内视角: \(s["cn"] ?? "?")"))
-        menu.addItem(disabled("国外视角: \(s["intl"] ?? "?")"))
-        menu.addItem(disabled("谷歌/被封: \(s["gfw"] ?? "?")  (Google: \(s["google"] ?? "?"))"))
+        exitCities.update(network: s, check: cs)
+        menu.addItem(disabled("国内视角: \(exitCities.label(s["cn"]))"))
+        menu.addItem(disabled("国外视角: \(exitCities.label(s["intl"]))"))
+        menu.addItem(disabled("Cloudflare: \(exitCities.label(s["gfw"]))  (Google: \(s["google"] ?? "?"))"))
         menu.addItem(.separator())
         let timezoneTarget = s["gfwtz"] ?? "?"
         let authority = timezoneIP.isEmpty ? "待确认" : timezoneIP
@@ -729,6 +820,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if phase != nil {
             menu.addItem(disabled("正在检测…"))
         } else {
+            let remaining = exitSchedule.remaining()
+            if remaining > 0, exitKey(s) != exitSchedule.lastCompletedExit {
+                menu.addItem(disabled("出口变化体检冷却中 · 约 \(Int(ceil(remaining / 60))) 分钟后可复测"))
+            }
             menu.addItem(action("重新体检", #selector(runClaudeCheck)))
         }
         // 有自动项时直接修；只有手动项时按钮仍可点击，运行后给出可执行步骤。
@@ -800,8 +895,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(action("退出", #selector(quit)))
         item.menu = menu
 
-        autoCheckIfExitChanged(s)
-        resumeScoreReview()
+        scheduleAutomaticCheck(s)
     }
 
     func networkHistoryMenuItem(_ history: [NetworkHistoryPoint]) -> NSMenuItem {
@@ -821,8 +915,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let changes = history.filter(\.ipChanged).count
             submenu.addItem(disabled("24 小时统计: \(history.count) 次检测 · 确认换 IP \(changes) 次"))
             for route in NetworkRoute.allCases {
-                submenu.addItem(disabled(routeSummary(route, history: history)))
-                submenu.addItem(disabled(routeTimingSummary(route, history: history)))
+                let stats = RouteStatistics(route, history: history)
+                submenu.addItem(disabled(routeSummary(route, stats: stats)))
+                if !stats.samples.isEmpty {
+                    submenu.addItem(disabled(routeTimingSummary(stats)))
+                }
             }
         }
         item.submenu = submenu
@@ -835,22 +932,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return String(format: "%.2fs", seconds)
     }
 
-    func routeSummary(_ route: NetworkRoute, history: [NetworkHistoryPoint]) -> String {
-        let successes = history.filter { $0.succeeded(route) }
-        let failures = history.count - successes.count
-        let rate = history.isEmpty ? 0 : Int((Double(successes.count) * 100 / Double(history.count)).rounded())
-        let totals = successes.map { $0.seconds(for: route) }
-        let average = totals.isEmpty ? 0 : totals.reduce(0, +) / Double(totals.count)
-        let deltas = zip(totals.dropFirst(), totals).map { abs($0 - $1) }
-        let jitter = deltas.isEmpty ? 0 : deltas.reduce(0, +) / Double(deltas.count)
-        let averageText = totals.isEmpty ? "—" : formatNetworkDuration(average)
-        let jitterText = totals.count < 2 ? "—" : formatNetworkDuration(jitter)
-        return "\(route.title): \(rate)% 成功 · 失败 \(failures) · HTTPS \(averageText) · 抖动 \(jitterText)"
+    func routeSummary(_ route: NetworkRoute, stats: RouteStatistics) -> String {
+        guard !stats.samples.isEmpty else { return "\(route.title): 暂无检测记录" }
+        let averageText = stats.successes.isEmpty ? "—" : formatNetworkDuration(stats.average)
+        let jitterText = stats.successes.count < 2 ? "—" : formatNetworkDuration(stats.jitter)
+        return "\(route.title): \(stats.rate)% 成功 · 失败 \(stats.failures)/\(stats.samples.count) · HTTPS \(averageText) · 抖动 \(jitterText)"
     }
 
-    func routeTimingSummary(_ route: NetworkRoute, history: [NetworkHistoryPoint]) -> String {
-        let samples = history.map { $0.sample(for: route) }.filter { $0.succeeded && $0.hasDetailedTiming }
-        guard !samples.isEmpty else { return "    TCP/TLS/TTFB: 旧版记录未采集" }
+    func routeTimingSummary(_ stats: RouteStatistics) -> String {
+        let samples = stats.successes.filter(\.hasDetailedTiming)
+        guard !samples.isEmpty else {
+            return stats.successes.isEmpty ? "    暂无成功样本" : "    TCP/TLS/TTFB: 旧版记录未采集"
+        }
         func average(_ value: (HTTPSRouteSample) -> Double) -> Double {
             samples.reduce(0) { $0 + value($1) } / Double(samples.count)
         }
@@ -890,13 +983,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return i
     }
 
-    // 状态跌到"不建议使用"时主动弹通知 —— 用户不会一直盯着菜单栏图标。
+    // 自动体检只更新图标和档位基线，避免后续刷新时补发通知。
     // 只在档位变化时弹，同一档不重复打扰。
     var lastSafetyTier: SafetyTier?
     func alertIfUnsafe(_ tier: SafetyTier, score: Int, verdict: String) {
         guard tier != .pending else { return }
         defer { lastSafetyTier = tier }
-        guard let previous = lastSafetyTier, tier != previous else { return }
+        guard !automaticCheckRunning, let previous = lastSafetyTier, tier != previous else { return }
         if tier == .safe {
             notify("Claude 环境已恢复", "\(score) 分，关键检测项已通过")
         } else {
@@ -904,55 +997,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func autoCheckIfExitChanged(_ s: [String: String]) {
-        let busy = phase != nil || scanProcess != nil || bridge != nil || probe != nil
-        if exitSchedule.shouldStart(s, busy: busy) { fullCheck() }
-    }
-
-    func resumeScoreReview() {
-        let busy = phase != nil || bridge != nil || probe != nil || scanProcess != nil
-        guard scoreReview.shouldRetry(now: Date().timeIntervalSince1970, busy: busy) else { return }
-        phase = "等待评分复核"
-        // 异步进入，避免在构建菜单的 refresh 调用栈内再次刷新。
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            // 启动检测可能在此期间取得运行权；尚未启动的复测不消耗重试机会。
-            self.scoreReview.observe(self.readStatus(claudeProbeStatePath), now: Date().timeIntervalSince1970)
-            let busy = self.scanProcess != nil || self.bridge != nil || self.probe != nil
-            guard self.scoreReview.shouldRetry(now: Date().timeIntervalSince1970, busy: busy) else {
-                self.phase = nil; self.refresh(); return
-            }
-            self.scoreReview.begin(now: Date().timeIntervalSince1970)
-            UserDefaults.standard.set(self.scoreReview.attemptedKey, forKey: "scoreReviewAttemptedKey")
-            self.phase = "评分复核"
-            self.refresh()
-            self.runScript(["--quiet"], claudeScriptPath) { [weak self] _ in
-                guard let self else { return }
-                self.scoreReview.finish()
-                self.phase = nil
-                self.refresh()
-            }
+    // 单次定时器按故障记录的时间唤醒，避免等待下一轮 30 秒界面刷新。
+    // 到期重新读取状态。若正忙，任务结束后的 refresh 会再检查，不提前消耗重试机会。
+    private func observeScoreReview(_ record: [String: String]) {
+        let previousKey = scoreReview.key
+        let now = Date().timeIntervalSince1970
+        scoreReview.observe(record, now: now)
+        guard scoreReview.key != previousKey else { return }
+        reviewTimer?.invalidate()
+        reviewTimer = nil
+        guard let due = scoreReview.retryAt, due > now else { return }
+        reviewTimer = Timer.scheduledTimer(withTimeInterval: due - now, repeats: false) { [weak self] _ in
+            self?.refresh()
         }
     }
 
-    // 先采浏览器指纹，再只运行一次完整评分。
-    func fullCheck(_ args: [String] = ["--quiet"], activateBrowser: Bool = false) {
+    private func scheduleAutomaticCheck(_ snapshot: [String: String]) {
+        let now = Date()
+        let busy = phase != nil || scanProcess != nil || bridge != nil || probe != nil
+        // 两项同时到期时，最新出口的完整体检已包含评分，避免重复执行。
+        if exitSchedule.shouldStart(snapshot, busy: busy, now: now) {
+            exitSchedule.beginAutomatic(at: now)
+            UserDefaults.standard.set(now, forKey: Self.automaticStartKey)
+            automaticCheckRunning = true
+            runInternalProbe(["--quiet"], id: UUID())
+            return
+        }
+
+        // 临时故障复核只重跑评分，既不等待也不重置出口体检的冷却时间。
+        guard scoreReview.shouldRetry(now: now.timeIntervalSince1970, busy: busy) else { return }
+        scoreReview.begin(now: now.timeIntervalSince1970)
+        UserDefaults.standard.set(scoreReview.attemptedKey, forKey: "scoreReviewAttemptedKey")
+        automaticCheckRunning = true
+        phase = "评分复核"
+        refresh()
+        runScript(["--quiet"], claudeScriptPath) { [weak self] _ in
+            guard let self else { return }
+            self.scoreReview.finish()
+            self.automaticCheckRunning = false
+            self.phase = nil
+            self.refresh()
+        }
+    }
+
+    private func runInternalProbe(_ args: [String], id: UUID) {
+        guard browserProbeEnabled else { runScore(args, id: id); return }
+        phase = "内置检测"
+        probe = BrowserProbe(outPath: browserPath) { [weak self] in
+            self?.probe = nil
+            self?.runScore(args, id: id)
+        }
+        refresh()
+        probe?.run()
+    }
+
+    // 只有手动「重新体检」才启动本地报告服务并打开默认浏览器。
+    @objc func runClaudeCheck() {
         guard phase == nil, bridge == nil else { return }
+        let args = ["--quiet", "--refresh-network"]
         let id = UUID()
         guard browserProbeEnabled else { runScore(args, id: id); return }
         phase = "浏览器指纹"
         refresh()
-        bridge = BrowserBridge(outPath: browserPath, activateBrowser: activateBrowser, collected: { [weak self] ok in
+        bridge = BrowserBridge(outPath: browserPath, collected: { [weak self] ok in
             guard let self else { return }
             if ok {
                 self.runScore(args, id: id)
             } else {
                 self.bridge = nil
-                self.probe = BrowserProbe(outPath: browserPath) { [weak self] in
-                    self?.probe = nil
-                    self?.runScore(args, id: id)
-                }
-                self.probe?.run()
+                self.runInternalProbe(args, id: id)
             }
         }, cleanedUp: { [weak self] in
             guard let self else { return }
@@ -970,6 +1083,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let result = self.readStatus(reviewing ? baseDir + "/claude_status_candidate" : claudeStatusPath)
             let completed = status == 0 && result["check_id"] == id.uuidString
             self.exitSchedule.finish(completed ? result : nil)
+            self.automaticCheckRunning = false
             if let report = self.bridge {
                 self.publishedReports[id] = report
                 self.bridge = nil
@@ -980,7 +1094,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // 隐藏开关，正常用户不需要知道体检内部分两步。真要关:
+    // 保留已有的浏览器采集禁用选项。
     //   defaults write local.cc browserProbe -bool false
     var browserProbeEnabled: Bool {
         UserDefaults.standard.object(forKey: "browserProbe") as? Bool ?? true
@@ -1014,9 +1128,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if score < 0 {
             sub.addItem(disabled("尚未体检"))
         } else {
+            if c["brsource"] == "webview" {
+                sub.addItem(disabled("内置 WebKit 检测 · 点击「重新体检」检查默认浏览器"))
+            } else if c["brsource"] == "browser" {
+                sub.addItem(disabled("浏览器检测 · \(c["brbrowser"] ?? "默认浏览器")"))
+            }
             if verifying {
                 switch reviewLabel {
-                case "待复核": sub.addItem(disabled("等待一次自动复测；已有任务结束后继续"))
+                case "待复核":
+                    let due = scoreReview.retryAt ?? 0
+                    sub.addItem(disabled(due > Date().timeIntervalSince1970
+                        ? "临时故障发生 1 分钟后静默复测一次" : "等待当前任务结束后静默复测一次"))
                 case "复核中": sub.addItem(disabled("正在执行一次评分复测，复用已有浏览器数据"))
                 default: sub.addItem(colored("复核未完成，请重新体检", .systemOrange))
                 }
@@ -1130,8 +1252,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.submenu = sub
         return item
     }
-
-    @objc func runClaudeCheck() { fullCheck(["--quiet", "--refresh-network"], activateBrowser: true) }
 
     @objc func toggleBrowserProbe() {
         UserDefaults.standard.set(!browserProbeEnabled, forKey: "browserProbe")
@@ -1320,13 +1440,17 @@ final class BrowserProbe: NSObject, WKScriptMessageHandler {
 
     func run() {
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
         cfg.userContentController.add(self, name: "cc")
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1, height: 1), configuration: cfg)
         webView = wv
         // 离屏窗口: WKWebView 不在窗口层级里时，系统会把 setTimeout 节流到几十秒，
         // WebRTC 那段等不到结果。挂进一个屏幕外的 1px 窗口就恢复正常速度。
-        let w = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 1, height: 1),
-                         styleMask: .borderless, backing: .buffered, defer: false)
+        let w = NSPanel(contentRect: NSRect(x: -10000, y: -10000, width: 1, height: 1),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.ignoresMouseEvents = true
+        w.collectionBehavior = [.transient, .ignoresCycle]
         w.contentView = wv
         w.alphaValue = 0.01
         w.orderBack(nil)
@@ -1351,7 +1475,7 @@ final class BrowserProbe: NSObject, WKScriptMessageHandler {
     }
 
     private func write(_ dict: [String: Any]) {
-        var txt = "time=\(Int(Date().timeIntervalSince1970))\n"
+        var txt = "time=\(Int(Date().timeIntervalSince1970))\nsource=webview\n"
         for (k, v) in dict.sorted(by: { $0.key < $1.key }) {
             txt += "\(k)=\(String(describing: v).replacingOccurrences(of: "\n", with: " "))\n"
         }
@@ -1379,7 +1503,6 @@ final class BrowserProbe: NSObject, WKScriptMessageHandler {
       };
       try {
         // ── 浏览器身份画像 ──
-        out.source = 'webview';
         out.ua_js = navigator.userAgent || '';
         out.languages = (navigator.languages || []).join(',');
         const ro = Intl.DateTimeFormat().resolvedOptions();
@@ -1513,7 +1636,6 @@ final class BrowserBridge {
     private var cleanupTimer: Timer?
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
     private let outPath: String
-    private let activateBrowser: Bool
     private let collected: (Bool) -> Void
     private let cleanedUp: () -> Void
     private let ready: ((URL) -> Void)?
@@ -1521,11 +1643,10 @@ final class BrowserBridge {
     private var cleaned = false
     private var reportData: Data?
 
-    init(outPath: String, activateBrowser: Bool = false,
+    init(outPath: String,
          collected: @escaping (Bool) -> Void,
          cleanedUp: @escaping () -> Void, ready: ((URL) -> Void)? = nil) {
         self.outPath = outPath
-        self.activateBrowser = activateBrowser
         self.collected = collected
         self.cleanedUp = cleanedUp
         self.ready = ready
@@ -1549,7 +1670,7 @@ final class BrowserBridge {
                     ready(reportURL)
                 } else {
                     let config = NSWorkspace.OpenConfiguration()
-                    config.activates = self.activateBrowser
+                    config.activates = true
                     config.addsToRecentItems = false
                     NSWorkspace.shared.open(reportURL, configuration: config, completionHandler: nil)
                 }
@@ -1832,8 +1953,8 @@ final class BrowserBridge {
             const matrixSection=element("section"); matrixSection.append(element("h2","","信号一致性矩阵"),element("p","desc","比单项数量更重要的是出口、系统和浏览器彼此是否自洽。")); const matrixHost=element("div","matrix"); matrixSection.append(matrixHost); content.append(matrixSection);
             matrix(matrixHost,"三路出口",routeClass,routeLabel+(routes.complete?"":"（本轮检测未完整）"));
             const routeRows=section("本轮出口探测","仅代表这些探针的实际路径，不能证明所有应用出口一致。");
-            addRow(routeRows,"国内侧",txt(n.cn,"未获取"),true); addRow(routeRows,"国外侧",txt(n.intl,"未获取"),true); addRow(routeRows,"第三路",txt(n.gfw,"未获取"),true);
-            for(const [key,label] of [["cn","国内"],["intl","国外"],["gfw","第三路"],["google","Google 204"]])if(n[key+"_error"])addRow(routeRows,label+"失败原因",n[key+"_error"]);
+            addRow(routeRows,"国内侧",txt(n.cn,"未获取"),true); addRow(routeRows,"国外侧",txt(n.intl,"未获取"),true); addRow(routeRows,"Cloudflare",txt(n.gfw,"未获取"),true);
+            for(const [key,label] of [["cn","国内"],["intl","国外"],["gfw","Cloudflare"],["google","Google 204"],["gemini","Gemini"]])if(n[key+"_error"])addRow(routeRows,label+"失败原因",n[key+"_error"]);
             for(const family of ["4","6"]){const summary=({match:"地址一致",single:"仅一路样本",conflict:"地址不一致"})[n["ipv"+family+"_state"]];if(summary)addRow(routeRows,"IPv"+family,summary);}
             addRow(routeRows,"上次完整确认（历史参考）",txt(n.last_success)+" · "+txt(n.last_confirmed_ip));
             matrix(matrixHost,"系统时区 ↔ 出口时区",c.systz&&c.iptz&&c.systz===c.iptz?"good":c.iptz&&c.iptz!=="?"?"bad":"neutral",txt(c.systz)+" ↔ "+txt(c.iptz));
@@ -1847,10 +1968,10 @@ final class BrowserBridge {
             const changes=Number(c.ipchanges||0); matrix(matrixHost,"出口 IP 稳定性",changes<=1?"good":changes<=5?"warn":"bad","24 小时内确认变化 "+changes+" 次 · "+(changes<=1?"建议继续固定当前出口":"请关闭自动切换并固定单一出口"));
 
             let rows=section("出口与 IP","真实系统探测，不依赖单一浏览器接口。");
-            addRow(rows,"权威出口 IP",n.timezone_ip||n.gfw||c.ip,true); addRow(rows,"国内视角",n.cn,true); addRow(rows,"国外视角",n.intl,true); addRow(rows,"谷歌侧",n.gfw,true);
+            addRow(rows,"权威出口 IP",n.timezone_ip||n.gfw||c.ip,true); addRow(rows,"国内视角",n.cn,true); addRow(rows,"国外视角",n.intl,true); addRow(rows,"Cloudflare",n.gfw,true);
             addRow(rows,"国家 / 城市",txt(c.countryname)+" · "+txt(c.country)+" · "+txt(c.city)); addRow(rows,"ISP / ASN",txt(c.isp)+" · "+txt(c.asn)); addRow(rows,"IP 类型",c.iptype); addRow(rows,"经纬度",txt(c.latitude)+", "+txt(c.longitude));
             addRow(rows,"多源情报",txt(c.intelsources)+" · "+txt(c.intelcount,"0")+" 个来源"); addRow(rows,"IPv6",txt(c.ipv6)+" · "+txt(c.ipv6country)); addRow(rows,"IPv6 来源",ipv6Origin(c));
-            addRow(rows,"Cloudflare",txt(c.cfip)+" · "+txt(c.colo)+" / "+txt(c.cfloc)+" · WARP "+txt(c.cfwarp)); addRow(rows,"代理形态",c.proxymode);
+            addRow(rows,"Cloudflare Trace",txt(c.cfip)+" · "+txt(c.colo)+" / "+txt(c.cfloc)+" · WARP "+txt(c.cfwarp)); addRow(rows,"代理形态",c.proxymode);
 
             rows=section("时区、区域与语言"); addRow(rows,"出口 IANA 时区",c.iptz); addRow(rows,"系统时区",c.systz); addRow(rows,"浏览器时区",b.tz); addRow(rows,"UTC 偏移",txt(c.tzoffset)+" · 浏览器 UTC"+(Number(b.tzoffset)>=0?"+":"")+txt(b.tzoffset));
             addRow(rows,"系统区域 / 语言",txt(c.locale)+" · "+txt(c.langs)); addRow(rows,"Intl Locale",b.locale); addRow(rows,"浏览器语言",b.languages); addRow(rows,"语言变体",b.language_variant); addRow(rows,"Emoji 风格",b.emoji_style);
@@ -1869,7 +1990,7 @@ final class BrowserBridge {
             addRow(rows,"WebGL Vendor",b.webgl_vendor); addRow(rows,"WebGL Renderer",b.webgl_renderer); addRow(rows,"Canvas Hash",b.canvas,true); addRow(rows,"中文字体",txt(b.fonts,"无")); addRow(rows,"厂商字体",txt(b.fonts_vendor,"无"));
 
             rows=section("线路质量","最近 24 小时成功率与本次 TCP、TLS、TTFB、总耗时。");
-            [["cn","国内"],["intl","国外"],["gfw","谷歌侧"],["google","Google 204"]].forEach(([key,label])=>{const v=q[key]||{};addRow(rows,label,txt(v.successRate,"0")+"% 成功 · 失败 "+txt(v.failures,"0")+" · TCP "+duration(v.connect)+" · TLS "+duration(v.tls)+" · TTFB "+duration(v.ttfb)+" · 总耗时 "+duration(v.total)+" · 抖动 "+duration(v.jitter)+" · HTTP "+txt(v.http));});
+            [["cn","国内"],["intl","国外"],["gfw","Cloudflare"],["google","Google 204"],["gemini","Gemini"]].forEach(([key,label])=>{const v=q[key];if(!v?.samples){addRow(rows,label,"暂无检测记录");return;}addRow(rows,label,txt(v.successRate,"0")+"% 成功 · 失败 "+txt(v.failures,"0")+"/"+v.samples+" · TCP "+duration(v.connect)+" · TLS "+duration(v.tls)+" · TTFB "+duration(v.ttfb)+" · 总耗时 "+duration(v.total)+" · 抖动 "+duration(v.jitter)+" · HTTP "+txt(v.http));});
 
             const signals=parseSignals(c.signals); const signalSection=element("section"); signalSection.append(element("h2","","26 项加权评分明细"),element("p","desc","新增浏览器诊断只作为证据展示；安全档位仍由经过测试的 100 分模型决定。")); const table=element("table","signal-table"); const head=element("tr");["分组","检测项","证据","得分"].forEach(v=>head.append(element("th","",v))); const thead=element("thead");thead.append(head);const tbody=element("tbody");signals.forEach(s=>{const tr=element("tr");tr.append(element("td","",s.group),element("td","",s.label),element("td","",s.value),element("td",s.points===s.weight?"full":"miss",s.points+" / "+s.weight));tbody.append(tr);});table.append(thead,tbody);signalSection.append(table);content.append(signalSection);
 

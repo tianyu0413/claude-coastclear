@@ -12,3 +12,11 @@ canonical_ip() {
 same_family() {
   [[ "$1" == *:* && "$2" == *:* || "$1" == *.* && "$1" != *:* && "$2" == *.* && "$2" != *:* ]]
 }
+
+# 城市来自已有的 JSON 响应。保留原文，避免分隔符或换行破坏探针记录和状态文件。
+json_city() {
+  local city
+  city=$(/usr/bin/plutil -extract city raw -expect string -o - - 2>/dev/null) || return 1
+  [[ -n "$city" && "$city" != "?" && "$city" != *[[:cntrl:]]* && "$city" != *'|'* ]] || return 1
+  printf '%s' "$city"
+}

@@ -60,9 +60,9 @@ notify() {
     u=$(stat -f%Su /dev/console 2>/dev/null)
     uid=$(id -u "$u" 2>/dev/null)
     [[ -n "$uid" ]] && launchctl asuser "$uid" sudo -u "$u" \
-      osascript -e "display notification \"$msg\" with title \"$title\" sound name \"Submarine\"" >/dev/null 2>&1
+      osascript -e "display notification \"$msg\" with title \"$title\"" >/dev/null 2>&1
   else
-    osascript -e "display notification \"$msg\" with title \"$title\" sound name \"Submarine\"" >/dev/null 2>&1
+    osascript -e "display notification \"$msg\" with title \"$title\"" >/dev/null 2>&1
   fi
 }
 
@@ -94,8 +94,11 @@ write_status() {
     echo "cn=$cn"
     echo "intl=$intl"
     echo "gfw=$gfw"
+    printf 'cn_city=%s\ngfw_city=%s\n' "${CN_CITY:-}" "${GFW_CITY:-}"
     echo "google=$google"
     echo "google_error=${GOOGLE_ERROR:-}"
+    echo "gemini=$gemini"
+    echo "gemini_error=$GEMINI_ERROR"
     echo "gfwtz=$gfwtz"
     echo "region_state=${REGION_STATE:-unknown}"
     echo "region_last_success=${REGION_LAST_SUCCESS:-}"
@@ -142,8 +145,7 @@ write_confirmed_state() {
   mv -f "$tmp" "$STATE" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
 }
 
-# 一行一个检测样本。前 13 列兼容旧版；后 16 列为四路 HTTPS/TCP 指标：
-# 每路依次追加 TCP connect、TLS、TTFB、HTTP 状态码（耗时单位均为秒）。
+# 前 29 列保留旧版布局。第 30–35 列为 Gemini 总耗时、成功标记、TCP、TLS、TTFB 和 HTTP 状态码。
 # 写入时顺便裁掉 24 小时以前的数据，并限制最多 5000 行，手动频繁检测也不会无限增长。
 record_history() {
   local result="$1" ip="$2" changed="$3"
@@ -153,14 +155,18 @@ record_history() {
     if [[ -f "$HISTORY" ]]; then
       awk -F'|' -v cutoff="$cutoff" '$1 ~ /^[0-9]+$/ && $1 >= cutoff' "$HISTORY" 2>/dev/null | tail -n 4999
     fi
-    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-      "$now" "$PROBE_SECONDS" "$result" "${ip:-?}" "$changed" \
-      "$CN_SECONDS" "$CN_OK" "$INTL_SECONDS" "$INTL_OK" \
-      "$GFW_SECONDS" "$GFW_OK" "$GOOGLE_SECONDS" "$GOOGLE_OK" \
-      "$CN_CONNECT_SECONDS" "$CN_TLS_SECONDS" "$CN_TTFB_SECONDS" "$CN_HTTP_CODE" \
-      "$INTL_CONNECT_SECONDS" "$INTL_TLS_SECONDS" "$INTL_TTFB_SECONDS" "$INTL_HTTP_CODE" \
-      "$GFW_CONNECT_SECONDS" "$GFW_TLS_SECONDS" "$GFW_TTFB_SECONDS" "$GFW_HTTP_CODE" \
+    local IFS='|'
+    local -a fields=(
+      "$now" "$PROBE_SECONDS" "$result" "${ip:-?}" "$changed"
+      "$CN_SECONDS" "$CN_OK" "$INTL_SECONDS" "$INTL_OK"
+      "$GFW_SECONDS" "$GFW_OK" "$GOOGLE_SECONDS" "$GOOGLE_OK"
+      "$CN_CONNECT_SECONDS" "$CN_TLS_SECONDS" "$CN_TTFB_SECONDS" "$CN_HTTP_CODE"
+      "$INTL_CONNECT_SECONDS" "$INTL_TLS_SECONDS" "$INTL_TTFB_SECONDS" "$INTL_HTTP_CODE"
+      "$GFW_CONNECT_SECONDS" "$GFW_TLS_SECONDS" "$GFW_TTFB_SECONDS" "$GFW_HTTP_CODE"
       "$GOOGLE_CONNECT_SECONDS" "$GOOGLE_TLS_SECONDS" "$GOOGLE_TTFB_SECONDS" "$GOOGLE_HTTP_CODE"
+      "$GEMINI_SECONDS" "$GEMINI_OK" "$GEMINI_CONNECT_SECONDS" "$GEMINI_TLS_SECONDS" "$GEMINI_TTFB_SECONDS" "$GEMINI_HTTP_CODE"
+    )
+    printf '%s\n' "${fields[*]}"
   } >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
   mv -f "$tmp" "$HISTORY" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
 }
@@ -220,7 +226,7 @@ load_probe_state() {
   [[ -n "$LAST_SUCCESS" ]] || LAST_SUCCESS="$SNAP_LAST_SUCCESS"
   [[ -n "$STABLE_CONSISTENT" ]] || STABLE_CONSISTENT="$SNAP_CONSISTENT"
   [[ -n "$STABLE_TIMEZONE" ]] || STABLE_TIMEZONE="$SNAP_GFWTZ"
-  # v4.4 以前没有独立的时区权威出口；可从已确认谷歌侧出口平滑迁移。
+  # v4.4 以前没有独立的时区权威出口；可从已确认 Cloudflare 出口平滑迁移。
   if [[ -z "$TIMEZONE_IP" ]]; then
     if is_ip "$SNAP_GFW"; then TIMEZONE_IP="$SNAP_GFW"
     elif is_ip "$STABLE_IP"; then TIMEZONE_IP="$STABLE_IP"
@@ -291,9 +297,9 @@ normal_decimal() { is_decimal "$1" && printf '%s' "$1" || printf '0'; }
 sum_decimal() { awk -v a="$(normal_decimal "$1")" -v b="$(normal_decimal "$2")" 'BEGIN { printf "%.6f", a + b }'; }
 
 # 从一组 HTTPS 候选 URL 里取到第一个合法 IP，并返回该次 HTTPS/TCP 指标：
-# IP|TCP connect|TLS|TTFB|累计 total|HTTP code。失败也返回累计耗时，便于趋势图反映真实波动。
+# IP|TCP connect|TLS|TTFB|累计 total|HTTP code[|错误|城市]。失败也返回累计耗时。
 get_first_ip() {
-  local url ip body_file metrics connect tls ttfb total code
+  local url ip body_file metrics connect tls ttfb total code city=""
   local accumulated="0" last_code="000" rc errors="" reason body
   for url in "$@"; do
     body_file=$(mktemp "$DATA_DIR/.https-probe.XXXXXX") || return 1
@@ -316,7 +322,14 @@ get_first_ip() {
       *) ip=$(printf '%s' "$body" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g') ;;
     esac
     if [[ $rc -eq 0 && "$code" =~ ^2[0-9][0-9]$ ]] && ip=$(canonical_ip "$ip"); then
-      printf '%s|%s|%s|%s|%s|%s\n' "$ip" "$connect" "$tls" "$ttfb" "$accumulated" "$code"
+      if [[ "$url" == https://myip.ipip.net* ]]; then
+        # IPIP 的地名部分为「国家 省份 城市」，双空格后是运营商。
+        city=$(awk -F '来自于：' 'NR == 1 && NF == 2 {
+          sub(/^ +/, "", $2); sub(/  .*/, "", $2)
+          if (split($2, part, " ") == 3 && part[3] !~ /[|[:cntrl:]]/) print part[3]
+        }' <<<"$body")
+      fi
+      printf '%s|%s|%s|%s|%s|%s%s\n' "$ip" "$connect" "$tls" "$ttfb" "$accumulated" "$code" "${city:+||$city}"
       return 0
     fi
     case "$rc" in
@@ -334,7 +347,7 @@ get_first_ip() {
   return 1
 }
 
-# 四路质量探测都使用 HTTPS over TCP，不再用 ICMP/ping，也不再用明文 HTTP。
+# 五路质量探测都使用 HTTPS over TCP，不再用 ICMP/ping，也不再用明文 HTTP。
 # 固定国内侧探针，避免备用域名走不同路径，悄悄改变本轮含义。
 ip_china() {
   get_first_ip "https://myip.ipip.net"
@@ -348,7 +361,7 @@ ip_intl() {
     "https://ifconfig.me/ip"
 }
 
-# 被封/谷歌侧视角：作为 Claude/Google 实际路径与系统时区的权威出口。
+# 第三路优先查询 Cloudflare，保留备用来源和原有地区确认逻辑。
 ip_gfw() {
   get_first_ip \
     "https://www.cloudflare.com/cdn-cgi/trace" \
@@ -370,18 +383,61 @@ google_reachable() {
   [[ "$code" == "204" || "$code" == "200" ]]
 }
 
+# 只接受目标站点直接返回的 robots.txt，避免把登录跳转和 HTTP 200 验证页当成成功。
+gemini_reachable() {
+  local body metrics rc=0
+  body=$(mktemp "$DATA_DIR/.gemini.XXXXXX") || return 1
+  metrics=$(curl -q -fsS --connect-timeout 10 --max-time 12 --max-filesize 65536 -o "$body" \
+    -w '%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{http_code}' \
+    "https://gemini.google.com/robots.txt" 2>/dev/null) || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    if [[ "${metrics##*|}" != 200 ]]; then
+      rc=1
+    elif ! LC_ALL=C grep -Eiq '^[[:space:]]*user-agent[[:space:]]*:[[:space:]]*[^#[:space:]]' "$body"; then
+      metrics="$metrics|响应不是有效的 robots.txt"
+      rc=1
+    fi
+  fi
+  rm -f "$body"
+  printf '%s\n' "$metrics"
+  return "$rc"
+}
+
+# Google 和 Gemini 独立记录连通性，不参与三路出口判定。
+run_web_route() {
+  local prefix="$1" func="$2" payload rc=0 connect tls ttfb total code error
+  payload=$("$func") || rc=$?
+  IFS='|' read -r connect tls ttfb total code error <<<"$payload"
+  [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
+  case "$rc" in
+    0) error="" ;;
+    28) error="请求超时" ;;
+    6) error="域名解析失败" ;;
+    63) error="响应超过大小限制" ;;
+    *) if [[ "$code" == 000 ]]; then error="网络连接失败"; else error="${error:-HTTP $code}"; fi ;;
+  esac
+  printf -v "${prefix}_CONNECT_SECONDS" '%s' "$(normal_decimal "$connect")"
+  printf -v "${prefix}_TLS_SECONDS" '%s' "$(normal_decimal "$tls")"
+  printf -v "${prefix}_TTFB_SECONDS" '%s' "$(normal_decimal "$ttfb")"
+  printf -v "${prefix}_SECONDS" '%s' "$(normal_decimal "$total")"
+  printf -v "${prefix}_HTTP_CODE" '%s' "$code"
+  printf -v "${prefix}_ERROR" '%s' "$error"
+  printf -v "${prefix}_OK" '%s' "$((rc == 0))"
+}
+
 # 解析单路探测结果并写入统一指标变量；测试桩只返回 IP 时也保持兼容。
 run_ip_route() {
-  local prefix="$1" func="$2" payload="" rc=0 ip connect tls ttfb total code error=""
+  local prefix="$1" func="$2" payload="" rc=0 ip connect tls ttfb total code error="" city=""
   payload=$($func) || rc=$?
   if [[ "$payload" == *'|'* ]]; then
-    IFS='|' read -r ip connect tls ttfb total code error <<<"$payload"
+    IFS='|' read -r ip connect tls ttfb total code error city <<<"$payload"
   else
     ip="$payload"; connect=0; tls=0; ttfb=0; total=0; code=0
   fi
   if [[ $rc -ne 0 ]] || ! ip=$(canonical_ip "$ip"); then
-    rc=1; ip=""; error="${error:-未取得有效地址}"
+    rc=1; ip=""; city=""; error="${error:-未取得有效地址}"
   fi
+  printf -v "${prefix}_CITY" '%s' "$city"
   printf -v "${prefix}_ERROR" '%s' "$error"
   printf -v ROUTE_IP '%s' "$ip"
   printf -v "${prefix}_CONNECT_SECONDS" '%s' "$(normal_decimal "$connect")"
@@ -405,11 +461,15 @@ current_timezone() {
 
 # 取某个 IP 对应的 IANA 时区。三路情报均使用 HTTPS。
 ip_timezone() {
-  local ip="$1" tz
-  tz=$($CURL "https://ipinfo.io/${ip}/json" 2>/dev/null \
-        | grep -Eo '"timezone"[[:space:]]*:[[:space:]]*"[^"]+"' \
+  local ip="$1" tz response city
+  response=$($CURL "https://ipinfo.io/${ip}/json" 2>/dev/null)
+  tz=$(grep -Eo '"timezone"[[:space:]]*:[[:space:]]*"[^"]+"' <<<"$response" \
         | grep -Eo '[A-Za-z_]+/[A-Za-z_/]+' | head -1)
-  [[ "$tz" == */* ]] && { echo "$tz"; return 0; }
+  if [[ "$tz" == */* ]]; then
+    city=$(json_city <<<"$response") || city=""
+    printf '%s|%s\n' "$tz" "$city"
+    return 0
+  fi
   tz=$($CURL "https://ipapi.co/${ip}/timezone" 2>/dev/null)
   [[ "$tz" == */* ]] && { echo "$tz"; return 0; }
   tz=$($CURL "https://ipwho.is/${ip}?fields=timezone" 2>/dev/null \
@@ -502,8 +562,7 @@ confirm_timezone_candidate() {
 }
 
 
-# 谷歌侧出口独立于国内/国外辅助探针确认。这样即使辅助接口波动，只要实际
-# Claude/Google 路径连续两次确认，仍可更新建议；系统时区只在本次修复获确认时修改。
+# 第三路独立确认出口时区，辅助接口波动不影响建议。修改系统时区仍需本次确认。
 sync_timezone_from_gfw() {
   local candidate_ip="$1" previous_ip="$TIMEZONE_IP" raw_timezone="" target_timezone="" country=""
   is_ip "$candidate_ip" || return 1
@@ -518,7 +577,7 @@ sync_timezone_from_gfw() {
     if [[ $PENDING_TIMEZONE_IP_COUNT -lt $CONFIRM_REQUIRED ]]; then
       REGION_STATE=verifying
       TIMEZONE_DETAIL="时区权威出口变化复核中：${candidate_ip}（${PENDING_TIMEZONE_IP_COUNT}/${CONFIRM_REQUIRED}）"
-      log "⏳ 谷歌侧出口变化待确认：${previous_ip} -> ${candidate_ip}（${PENDING_TIMEZONE_IP_COUNT}/${CONFIRM_REQUIRED}），暂不修改系统时区"
+      log "⏳ Cloudflare 出口变化待确认：${previous_ip} -> ${candidate_ip}（${PENDING_TIMEZONE_IP_COUNT}/${CONFIRM_REQUIRED}），暂不修改系统时区"
       return 1
     fi
   else
@@ -526,7 +585,9 @@ sync_timezone_from_gfw() {
     PENDING_TIMEZONE_IP_COUNT=0
   fi
 
-  raw_timezone=$(ip_timezone "$candidate_ip") || raw_timezone=""
+  local location
+  location=$(ip_timezone "$candidate_ip") || location=""
+  IFS='|' read -r raw_timezone GFW_CITY <<<"$location"
   if [[ "$raw_timezone" != */* ]]; then
     REGION_STATE=unknown
     PENDING_TIMEZONE=""; PENDING_TZ_COUNT=0
@@ -573,7 +634,7 @@ handle_incomplete_probe() {
   local missing=""
   [[ -z "$cn" ]] && missing="${missing}国内/"
   [[ -z "$intl" ]] && missing="${missing}国外/"
-  [[ -z "$gfw" ]] && missing="${missing}谷歌侧/"
+  [[ -z "$gfw" ]] && missing="${missing}Cloudflare/"
   missing="${missing%/}"
 
   if [[ $FAILURE_COUNT -ge $CONFIRM_REQUIRED ]]; then
@@ -628,7 +689,7 @@ confirm_or_commit_probe() {
   LAST_SUCCESS=$(date '+%Y-%m-%d %H:%M:%S')
 
   local gfwtz="$STABLE_TIMEZONE"
-  log "  谷歌侧出口 ${tz_ip}；时区权威出口 ${TIMEZONE_IP:-待确认} 对应时区: ${gfwtz:-解析失败}"
+  log "  Cloudflare 出口 ${tz_ip}；时区权威出口 ${TIMEZONE_IP:-待确认} 对应时区: ${gfwtz:-解析失败}"
 
   write_status "$consistent" "$cn" "$intl" "$gfw" "$goog" "${gfwtz:-?}" \
     "ok" 0 0 "三路探测完成" "$LAST_SUCCESS"
@@ -668,13 +729,13 @@ confirm_or_commit_probe() {
     return
   fi
 
-  [[ "$consistent" != "1" ]] && log "注意: 三路 IP 不一致（已确认）；系统时区仍独立跟随谷歌侧权威出口 ${TIMEZONE_IP:-待确认}"
+  [[ "$consistent" != "1" ]] && log "注意: 三路 IP 不一致（已确认）；系统时区仍独立跟随 Cloudflare 权威出口 ${TIMEZONE_IP:-待确认}"
   [[ "$gfwtz" == */* ]]
 }
 
 main_locked() {
   log "开始三路出口 IP 一致性检测（HTTPS/TCP）..."
-  local google_payload="" google_rc=0 connect tls ttfb total code
+  local gemini="不可达"
 
   if run_ip_route CN ip_china; then CN_OK=1; else CN_OK=0; fi
   cn="$ROUTE_IP"
@@ -683,32 +744,21 @@ main_locked() {
   if run_ip_route GFW ip_gfw; then GFW_OK=1; else GFW_OK=0; fi
   gfw="$ROUTE_IP"
 
-  google_payload=$(google_reachable) || google_rc=$?
-  IFS='|' read -r connect tls ttfb total code <<<"$google_payload"
-  GOOGLE_CONNECT_SECONDS=$(normal_decimal "$connect")
-  GOOGLE_TLS_SECONDS=$(normal_decimal "$tls")
-  GOOGLE_TTFB_SECONDS=$(normal_decimal "$ttfb")
-  GOOGLE_SECONDS=$(normal_decimal "$total")
-  [[ "$code" =~ ^[0-9]{3}$ ]] || code=0
-  GOOGLE_HTTP_CODE="$code"
-  if [[ $google_rc -eq 0 ]]; then goog="可达"; GOOGLE_OK=1; else goog="不可达"; GOOGLE_OK=0; fi
+  run_web_route GOOGLE google_reachable
+  if [[ $GOOGLE_OK == 1 ]]; then goog="可达"; else goog="不可达"; fi
+  run_web_route GEMINI gemini_reachable
+  [[ $GEMINI_OK == 1 ]] && gemini="可达"
 
-  case "$google_rc" in
-    0) GOOGLE_ERROR="" ;;
-    28) GOOGLE_ERROR="请求超时" ;;
-    6) GOOGLE_ERROR="域名解析失败" ;;
-    *) if [[ "$code" == 000 || "$code" == 0 ]]; then GOOGLE_ERROR="网络连接失败"; else GOOGLE_ERROR="HTTP $code"; fi ;;
-  esac
-
-  PROBE_SECONDS=$(awk -v a="$CN_SECONDS" -v b="$INTL_SECONDS" -v c="$GFW_SECONDS" -v d="$GOOGLE_SECONDS" \
-    'BEGIN { printf "%.6f", a + b + c + d }')
+  PROBE_SECONDS=$(awk -v a="$CN_SECONDS" -v b="$INTL_SECONDS" -v c="$GFW_SECONDS" -v d="$GOOGLE_SECONDS" -v e="$GEMINI_SECONDS" \
+    'BEGIN { printf "%.6f", a + b + c + d + e }')
 
   log "  国内视角 : ${cn:-获取失败}（HTTPS total ${CN_SECONDS}s, TCP ${CN_CONNECT_SECONDS}s, TLS ${CN_TLS_SECONDS}s, TTFB ${CN_TTFB_SECONDS}s, HTTP ${CN_HTTP_CODE}）"
   log "  国外视角 : ${intl:-获取失败}（HTTPS total ${INTL_SECONDS}s, TCP ${INTL_CONNECT_SECONDS}s, TLS ${INTL_TLS_SECONDS}s, TTFB ${INTL_TTFB_SECONDS}s, HTTP ${INTL_HTTP_CODE}）"
-  log "  被封/谷歌: ${gfw:-获取失败}（HTTPS total ${GFW_SECONDS}s, TCP ${GFW_CONNECT_SECONDS}s, TLS ${GFW_TLS_SECONDS}s, TTFB ${GFW_TTFB_SECONDS}s, HTTP ${GFW_HTTP_CODE}）"
+  log "  Cloudflare: ${gfw:-获取失败}（HTTPS total ${GFW_SECONDS}s, TCP ${GFW_CONNECT_SECONDS}s, TLS ${GFW_TLS_SECONDS}s, TTFB ${GFW_TTFB_SECONDS}s, HTTP ${GFW_HTTP_CODE}）"
   log "  Google 204: ${goog}（HTTPS total ${GOOGLE_SECONDS}s, TCP ${GOOGLE_CONNECT_SECONDS}s, TLS ${GOOGLE_TLS_SECONDS}s, TTFB ${GOOGLE_TTFB_SECONDS}s, HTTP ${GOOGLE_HTTP_CODE}）"
+  log "  Gemini: ${gemini}（HTTPS total ${GEMINI_SECONDS}s, TCP ${GEMINI_CONNECT_SECONDS}s, TLS ${GEMINI_TLS_SECONDS}s, TTFB ${GEMINI_TTFB_SECONDS}s, HTTP ${GEMINI_HTTP_CODE}）${GEMINI_ERROR}"
 
-  # 时区校正只依赖真正访问 Claude/Google 的谷歌侧出口，不再被国内/国外辅助接口阻塞。
+  # 地区判定仅依赖第三路出口。
   if is_ip "$gfw"; then
     sync_timezone_from_gfw "$gfw" || true
   else

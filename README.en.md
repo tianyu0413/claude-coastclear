@@ -6,7 +6,8 @@ A macOS menu bar tool that checks whether your network exit matches your system 
 
 ## Features
 
-- Three-route exit IP consistency check, with a line quality chart.
+- Three-route exit IP consistency check and a quality chart for five routes, including Cloudflare, Google and Gemini.
+- The menu shows each exit IP with the city name as returned by an existing check for that address. If no city is available, it shows just the IP without making another request.
 - Exit country, IP type and multi-source IP intelligence, DNS resolution, and IPv6 and WebRTC leak checks.
 - Whether system and browser timezone, region and language match the exit.
 - A 26-signal weighted score with risk levels, plus a full report in the browser.
@@ -43,8 +44,9 @@ bash uninstall.sh                # Remove the login item and delete the app afte
 
 ## Network access and privacy
 
-- Checks contact public IP lookup and connectivity services: ipip.net, ipify, icanhazip, ifconfig.me, ipinfo, ipapi.co, ipwho.is, ip-api (plain HTTP), ip.sb, myip.com, Cloudflare, Google and Anthropic. Browser checks also connect to Cloudflare and Google STUN servers.
-- A lightweight exit check runs every minute by default; the full check runs when the exit changes or when you start it.
+- Checks contact public IP lookup and connectivity services: ipip.net, ipify, icanhazip, ifconfig.me, ipinfo, ipapi.co, ipwho.is, ip-api (plain HTTP), ip.sb, myip.com, Cloudflare, Google (including `gemini.google.com/robots.txt`) and Anthropic. Browser checks also connect to Cloudflare and Google STUN servers.
+- Lightweight exit checks run every minute by default. Exit IP alerts remain independent. Automatic checks at startup and after exit changes run silently in embedded WebKit. The 20-minute cooldown for exit changes survives restarts. A provisional score caused by a transient failure gets one silent retry after a minute, independent of the cooldown.
+- Select “重新体检” to bypass the cooldown and open the report in your default browser. Its results may differ from embedded WebKit.
 - Results are stored only in `~/Library/Application Support/cc` (override with `CC_DATA_DIR`). The browser report is passed through a token-protected `127.0.0.1` local endpoint and is never uploaded.
 
 ## Notes

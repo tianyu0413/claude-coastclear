@@ -24,6 +24,19 @@ import Foundation
 @main
 struct Dump {
     static func main() {
+        let stamp = Int(Date().timeIntervalSince1970)
+        let four = "|0.1|stable|1.2.3.4|0|0.1|1|0.2|1|0.3|1|0.4|1"
+        let details = String(repeating: "|0.01|0.02|0.03|200", count: 4)
+        let rows = ["\(stamp-3)" + four, "\(stamp-2)" + four + details,
+                    "\(stamp-1)" + four + details + "|0.5|1|0.05|0.1|0.2|200",
+                    "\(stamp)" + four + details + "|12|0|0|0|0|000"]
+        let history = AppDelegate.parseNetworkHistory(rows.joined(separator: "\n"))
+        precondition(history.count == 4 && history[0].gemini == nil && history[1].gemini == nil)
+        precondition(history[2].gemini?.httpCode == 200 && history[2].gemini?.ttfbSeconds == 0.2)
+        let stats = RouteStatistics(.gemini, history: history)
+        precondition(stats.samples.count == 2 && stats.rate == 50 && stats.failures == 1 && stats.average == 0.5)
+        precondition(RouteStatistics(.gfw, history: history).successes.count == 4)
+        precondition(NetworkRoute.allCases.map(\.title) == ["国内", "国外", "Cloudflare", "Google", "Gemini"])
         var state = ["probe_epoch": "1000", "region_state": "ok", "gfw": "1.2.3.4", "timezone_ip": "1.2.3.4", "gfwtz": "America/Chicago"]
         precondition(currentRegionTitle(state, now: 1010) == "Chicago")
         state["region_state"] = "unknown"
@@ -38,6 +51,16 @@ struct Dump {
         state["gfwtz"] = "invalid"
         precondition(currentRegionTitle(state, now: 1010) == "地区待确认")
         precondition(currentRegionTitle([:], now: 1010) == "地区待确认")
+        let cities = ExitCityCache()
+        let routes = ["cn":"192.0.2.1", "cn_city":"上海", "intl":"192.0.2.2", "gfw":"2001:db8::1", "gfw_city":"Tokyo"]
+        cities.update(network: routes, check: ["ip":"192.0.2.2", "city":"San José"])
+        precondition(cities.label(routes["cn"]) == "192.0.2.1（上海）")
+        precondition(cities.label(routes["intl"]) == "192.0.2.2（San José）")
+        precondition(cities.label(routes["gfw"]) == "2001:db8::1（Tokyo）")
+        cities.update(network: ["intl":"2001:db8::1", "gfw":"2001:db8::2"], check: ["ip":"192.0.2.3", "city":"?"])
+        precondition(cities.label("2001:db8::1") == "2001:db8::1（Tokyo）")
+        precondition(cities.label("2001:db8::2") == "2001:db8::2")
+        precondition(cities.label("192.0.2.3") == "192.0.2.3" && cities.label("?") == "?")
         let net = ["network":"ok","consistent":"1","probe_complete":"1","region_state":"ok","probe_epoch":"1000",
                    "cn":"1.2.3.4","intl":"1.2.3.4","gfw":"1.2.3.4","timezone_ip":"1.2.3.4","gfwtz":"Asia/Taipei","timezone_synced":"1"]
         var schedule = ExitCheckSchedule()
@@ -53,6 +76,33 @@ struct Dump {
         precondition(schedule.shouldStart(changed, busy: false, now: now.addingTimeInterval(60)))
         schedule.finish(changed, now: now)
         precondition(!schedule.shouldStart(changed, busy: false, now: now))
+        // 冷却从自动体检开始计，检查失败、重新启动和评分复测都不能提前触发。
+        schedule.beginAutomatic(at: now)
+        schedule.finish(nil, now: now)
+        let before = now.addingTimeInterval(1199)
+        let due = now.addingTimeInterval(1200)
+        var latest = changed
+        latest["gfw"] = "9.8.7.6"
+        latest["probe_epoch"] = "2200"
+        precondition(schedule.remaining(at: before) == 1 && schedule.remaining(at: due) == 0)
+        precondition(!schedule.shouldStart(latest, busy: false, now: before))
+        let relaunched = ExitCheckSchedule(lastAutomaticStart: schedule.lastAutomaticStart)
+        precondition(!relaunched.shouldStart(latest, busy: false, now: before))
+        precondition(!schedule.shouldStart(net, busy: false, now: due)) // 快照过期
+        precondition(!schedule.shouldStart(latest, busy: true, now: due))
+        var incomplete = latest
+        incomplete["network"] = "verifying"
+        precondition(!schedule.shouldStart(incomplete, busy: false, now: due))
+        precondition(schedule.shouldStart(latest, busy: false, now: due))
+        // 手动体检可在冷却中更新基线，不消耗下一次自动机会。
+        schedule.finish(latest, now: before)
+        precondition(!schedule.shouldStart(latest, busy: false, now: due))
+        precondition(!schedule.shouldStart(latest, busy: false, now: due))
+        var different = latest
+        different["intl"] = "4.3.2.1"
+        precondition(schedule.shouldStart(different, busy: false, now: due))
+        schedule.beginAutomatic(at: due)
+        precondition(!schedule.shouldStart(different, busy: false, now: due))
         var score = net
         score["iptz"]="Asia/Taipei"; score["risklevel"]="安全"; score["safeuse"]="1"; score["score"]="100"
         precondition(SafetyTier.evaluate(net, score, [:], now: 1001) == .safe)
@@ -69,31 +119,43 @@ struct Dump {
         let record = ["state": "verifying", "time": "fixture", "failure_count": "1", "candidate_score": "96", "detail": "anthropic.com 超时"]
         retry.observe(record, now: 1000)
         precondition(retry.label(now: 1001) == "待复核")
-        precondition(!retry.shouldRetry(now: 1029, busy: false))
-        precondition(!retry.shouldRetry(now: 1030, busy: true))
-        // 出口 IP 不参与触发条件；任务空闲后仍能补测。
-        precondition(retry.shouldRetry(now: 1030, busy: false))
-        retry.begin(now: 1030)
-        precondition(retry.label(now: 1031) == "复核中")
+        // 复核 60 秒后到期。重复刷新不推迟计时，出口检查仍在 20 分钟冷却中。
+        var cooling = ExitCheckSchedule(lastAutomaticStart: now)
+        cooling.finish(net, now: now)
         retry.observe(record, now: 1040)
-        precondition(!retry.shouldRetry(now: 1040, busy: false))
-        precondition(retry.label(now: 1331) == "复核未完成")
+        precondition(retry.retryAt == 1060)
+        precondition(!retry.shouldRetry(now: 1059, busy: false))
+        precondition(!retry.shouldRetry(now: 1060, busy: true))
+        precondition(retry.shouldRetry(now: 1060, busy: false))
+        let reviewTime = Date(timeIntervalSince1970: 1060)
+        precondition(!cooling.shouldStart(changed, busy: false, now: reviewTime))
+        retry.begin(now: 1060)
+        precondition(retry.retryAt == nil && retry.label(now: 1061) == "复核中")
+        retry.observe(record, now: 1070)
+        precondition(!retry.shouldRetry(now: 1070, busy: false))
+        precondition(retry.label(now: 1361) == "复核未完成")
         retry.finish()
-        precondition(retry.label(now: 1041) == "复核未完成")
+        precondition(retry.label(now: 1071) == "复核未完成")
         precondition(!retry.shouldRetry(now: 2000, busy: false))
-        // 进程未能启动或没有发布结果时，不无限重试；重启也保留尝试标记。
+        precondition(cooling.remaining(at: reviewTime) == 1141)
+        precondition(cooling.shouldStart(latest, busy: false, now: due))
+        // 启动失败或没有发布结果时不无限重试，重启后保留尝试标记。
         var restored = ScoreReviewRetry(attemptedKey: retry.attemptedKey)
         restored.observe(record, now: 2000)
-        precondition(!restored.shouldRetry(now: 2030, busy: false))
-        precondition(restored.label(now: 2030) == "复核未完成")
-        retry.observe(["state": "ok"], now: 1050)
-        precondition(retry.label(now: 1050) == nil)
-        retry.observe(["state": "unstable"], now: 1051)
-        precondition(retry.label(now: 1051) == nil)
-        // 启动时发现旧记录也有一次恢复机会。
+        precondition(!restored.shouldRetry(now: 2060, busy: false))
+        precondition(restored.label(now: 2060) == "复核未完成")
+        retry.observe(["state": "ok"], now: 2070)
+        precondition(retry.label(now: 2070) == nil && retry.retryAt == nil)
+        var another = record
+        another["time"] = "new-fixture"
+        retry.observe(another, now: 2100)
+        precondition(retry.retryAt == 2160)
+        retry.observe(["state": "unstable"], now: 2150)
+        precondition(retry.label(now: 2160) == nil && !retry.shouldRetry(now: 2160, busy: false))
+        // 任务阻塞或重启后，即使已等待五分钟也不能将尚未执行的复核判为失败。
         var old = ScoreReviewRetry()
         old.observe(["state": "verifying", "time": "2000-01-01 00:00:00"], now: 2000000000)
-        precondition(old.label(now: 2000000000) == "复核未完成")
+        precondition(old.label(now: 2000000000) == "待复核")
         precondition(old.shouldRetry(now: 2000000000, busy: false))
         // 菜单 IPv6 行：地址、归属、来源，以及无 IPv6 / 未完成 / 旧版状态
         precondition(ipv6Summary(["ipv6status": "ok", "ipv6": "2408:8207::5", "ipv6country": "CN", "ipv6origin": "local"])
@@ -298,6 +360,7 @@ check "提供保持打开按钮" "$(grep -c '保持打开' "$TMP_DIR/report.html
 check "不再保留旧的 10 秒倒计时" "$(grep -c '10 秒后自动关闭\|本页将在 10 秒' "$TMP_DIR/report.html" || true)" 0
 check "时区匹配行使用原生选中态颜色" "$([[ $(grep -c 'plain("系统时区:' "$ROOT/menubar/StatusApp.swift" || true) -ge 2 ]] && echo yes)" yes
 check "时区匹配行不再硬编码绿色" "$(grep -c 'colored("系统时区:.*systemGreen' "$ROOT/menubar/StatusApp.swift" || true)" 0
+check "报告列出 Cloudflare、Google 204 和 Gemini" "$(grep -Fc '["gfw","Cloudflare"],["google","Google 204"],["gemini","Gemini"]].forEach' "$TMP_DIR/report.html" || true)" 1
 check "线路质量标题不再带 HTTPS/TCP 前缀" "$(grep -c 'HTTPS/TCP 线路质量' "$ROOT/menubar/StatusApp.swift" || true)" 0
 check "波动图支持鼠标移动取样" "$(grep -c 'override func mouseMoved' "$ROOT/menubar/StatusApp.swift" || true)" 1
 check "波动图提示悬停查看延迟" "$(grep -c '鼠标移到曲线上查看每次延迟' "$ROOT/menubar/StatusApp.swift" || true)" 1
@@ -317,14 +380,23 @@ check "菜单栏标题右侧包含展开箭头" "$([[ $(grep -c '\+ "  ›"' "$R
 python3 - "$ROOT/menubar/StatusApp.swift" <<'PYTEST'
 import pathlib,sys
 s=pathlib.Path(sys.argv[1]).read_text()
-assert 'runClaudeCheck() { fullCheck(["--quiet", "--refresh-network"], activateBrowser: true)' in s
-print('  ✓ 手动体检传入强制刷新参数')
-assert '        resumeScoreReview()' in s
-body=s[s.index('    func resumeScoreReview()'):s.index('    // 先采浏览器指纹')]
-assert 'self.runScript(["--quiet"], claudeScriptPath)' in body
-assert 'fullCheck(' not in body and '--fix' not in body
-assert 'self.scoreReview.finish()' in body and 'scoreReviewAttemptedKey' in body
-print('  ✓ 自动评分复测接入刷新流程，复用浏览器数据且仅运行只读评分')
+manual=s[s.index('    @objc func runClaudeCheck()'):s.index('    private func runScore(')]
+assert '["--quiet", "--refresh-network"]' in manual and 'exitSchedule' not in manual
+assert s.count('bridge = BrowserBridge(')==1 and 'bridge = BrowserBridge(' in manual
+assert 'self.runInternalProbe(args, id: id)' in manual
+print('  ✓ 只有手动体检打开浏览器，强制刷新出口，取消时仍可转入内置采集')
+auto=s[s.index('    private func scheduleAutomaticCheck('):s.index('    @objc func runClaudeCheck()')]
+assert 'scheduleAutomaticCheck(s)' in s and 'exitSchedule.shouldStart(' in auto
+assert 'lastAutomaticCheckStart' in s and 'UserDefaults.standard.set(now, forKey: Self.automaticStartKey)' in auto
+assert 'runInternalProbe(["--quiet"]' in auto and 'probe = BrowserProbe(' in auto
+assert 'runScript(["--quiet"], claudeScriptPath)' in auto
+assert 'self.scoreReview.finish()' in auto and 'scoreReviewAttemptedKey' in auto
+assert all(x not in auto for x in ['BrowserBridge(', 'NSWorkspace', 'notify(', '--fix', 'runClaudeCheck('])
+assert 'guard !automaticCheckRunning' in s and '.nonactivatingPanel' in s
+review = auto[auto.index('guard scoreReview.shouldRetry'):auto.index('    private func runInternalProbe')]
+assert 'exitSchedule' not in review and 'automaticStartKey' not in review
+assert 'reviewTimer?.invalidate()' in s and 'withTimeInterval: due - now, repeats: false' in s
+print('  ✓ 自动体检冷却 20 分钟，临时故障独立计时 1 分钟并只静默复核一次')
 PYTEST
 
 printf '\n'

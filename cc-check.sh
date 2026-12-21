@@ -345,7 +345,8 @@ parse_net() {
   ASN_NUM=""; ASN_NUM2=""; ASN_MATCH=-1
   if [[ -s "$TMP/ipapi" ]] && grep -q '"status":"success"' "$TMP/ipapi"; then
     COUNTRY=$(jget "$TMP/ipapi" countryCode); COUNTRY_NAME=$(jget "$TMP/ipapi" country)
-    CITY=$(jget "$TMP/ipapi" city); ISP=$(jget "$TMP/ipapi" isp); ASN=$(jget "$TMP/ipapi" as)
+    CITY=$(json_city <"$TMP/ipapi") || CITY=""
+    ISP=$(jget "$TMP/ipapi" isp); ASN=$(jget "$TMP/ipapi" as)
     HOSTING=0; grep -q '"hosting":true' "$TMP/ipapi" && HOSTING=1
     grep -q '"proxy":true' "$TMP/ipapi" && PROXY=1
   fi
@@ -387,6 +388,12 @@ parse_net() {
     elif [[ -n "$COUNTRY3" ]]; then COUNTRY="$COUNTRY3"; COUNTRY_NAME="$COUNTRY3"; ISP="$ISP3"
     elif [[ -n "$COUNTRY4" ]]; then COUNTRY="$COUNTRY4"; COUNTRY_NAME="$COUNTRY4"; ISP="$ISP4"
     fi
+  fi
+  # 仅从同一 IP、国家一致的已有响应补齐城市，包括没有 ip-api 结果的 IPv6。
+  if [[ -z "$CITY" && "$COUNTRY" =~ ^[A-Z]{2}$ ]]; then
+    if [[ "$COUNTRY2" == "$COUNTRY" ]]; then CITY=$(json_city <"$TMP/ipinfo") || CITY=""; fi
+    if [[ -z "$CITY" && "$COUNTRY3" == "$COUNTRY" ]]; then CITY=$(json_city <"$TMP/ipwho") || CITY=""; fi
+    if [[ -z "$CITY" && "$COUNTRY4" == "$COUNTRY" ]]; then CITY=$(json_city <"$TMP/ipsb") || CITY=""; fi
   fi
   # Cloudflare 边缘: 你实际落到哪个机房，反映真实网络位置(比 IP 库更难伪造)
   CF_COLO=""; CF_LOC=""; CF_IP=""; CF_WARP=""
@@ -733,7 +740,7 @@ compute_score() {
       "三路出口检测未完成或结果已过期" "等待重新检测；检查超时探针及代理线路"
   else
     sig 画像 "三路同协议比对" 6 30 "不一致" \
-      "同协议探针返回了不同的出口地址" "代理切全局模式，让国内/国外/谷歌三路走同一出口"
+      "同协议探针返回了不同的出口地址" "代理切全局模式，让国内/国外/Cloudflare 三路走同一出口"
   fi
 
   if [[ -n "$GFW_TZ" && "$GFW_TZ" == "$SYS_TZ" ]]; then
@@ -1355,6 +1362,7 @@ write_cstatus() {
     echo "countryconfirmed=${COUNTRY_CONFIRMED:-0}"; echo "fixlocale=${FIXABLE_LOCALE_TARGET:-}"
     echo "os=${OS_VER}"; echo "proxymode=${PROXY_MODE}"
     echo "vmhost=${VM_HOST}"; echo "ipchanges=${IP_CHANGES}"
+    echo "brsource=${BR_SOURCE:-unknown}"
     echo "brtz=${BR_TZ:-未采集}"; echo "brlangs=${BR_LANGS:-未采集}"; echo "brbrowser=${BR_BROWSER:-未知浏览器}"
     echo "brrtc=${BR_RTC:-无}"; echo "brrtcstatus=${BR_RTC_STATUS:-未采集}"
     echo "brrtccandidates=${BR_RTC_CANDIDATES:-0}"; echo "brrtcpublic=${BR_RTC_PUBLIC_COUNT:-0}"
