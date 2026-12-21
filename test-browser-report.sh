@@ -50,6 +50,7 @@ struct Dump {
         state["region_state"] = "ok"
         precondition(currentRegionTitle(state, now: 1010) == "地区待确认")
         state["timezone_ip"] = "5.6.7.8"; state["gfwtz"] = "Asia/Taipei"
+        state["network"] = "verifying"
         precondition(currentRegionTitle(state, now: 1010) == "Taipei")
         precondition(currentRegionTitle(state, now: 1400) == "地区待确认")
         state["gfwtz"] = "invalid"

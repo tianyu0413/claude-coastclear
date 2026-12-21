@@ -66,11 +66,103 @@ notification_count() { [[ -f "$NOTIFY_LOG" ]] && wc -l <"$NOTIFY_LOG" | tr -d ' 
   check "第三路复用同一响应" "$(value "$STATUS" gfw_city)/$(value "$STATUS" gfwtz)" "San Jose/America/Los_Angeles"
   check "两次请求取得两路城市" "$(wc -l <"$DATA_DIR/requests" | tr -d ' ')" 2
   PLACE="中国 上海"; EXIT_IP="2001:db8::2"
+  GEO='{"timezone":"America/Los_Angeles","city":"Oakland"}'
   main >/dev/null || true
-  check "省份和运营商不当城市，出口复核不串用旧城市" "$(value "$STATUS" cn_city)/$(value "$STATUS" gfw_city)" /
+  check "省份和运营商不当城市，出口复核时展示本轮城市" "$(value "$STATUS" cn_city)/$(value "$STATUS" gfw_city)" /Oakland
+  check "同一时区换 IP 即刻确认地区" "$(value "$STATUS" network)/$(value "$STATUS" region_state)/$(value "$STATUS" timezone_ip)" verifying/ok/2001:db8::2
   GEO='{"timezone":"America/Los_Angeles","city":"Test\nnetwork=bad"}'
   main >/dev/null || true
   check "异常城市不污染快照或影响时区" "$(value "$STATUS" gfw_city)/$(value "$STATUS" region_state)" /ok
+  curl() {
+    case "${!#}" in
+      https://ipinfo.io/*) echo '{"timezone":"Invalid/Zone"}' ;;
+      https://ipapi.co/*) echo '<html>error</html>' ;;
+      https://ipwho.is/*) echo '{"timezone":{"id":"Asia/Tokyo"}}' ;;
+    esac
+  }
+  check "跳过错误时区和 HTML，使用备用时区接口" "$(ip_timezone "$EXIT_IP")" Asia/Tokyo
+  exit "$FAIL"
+) || FAIL=1
+
+# 第一条请求必须等到另四条也已启动才能完成，不依赖机器快慢判断是否并行。
+(
+  export CC_DATA_DIR="$TEST_DIR/parallel"
+  source "$ROOT/cc-network.sh"
+  current_timezone() { echo Asia/Tokyo; }
+  ip_timezone() { echo Asia/Tokyo; }
+  ip_country() { echo JP; }
+  notify() { :; }
+  curl() {
+    local url="" output="" name="" body="192.0.2.15" n
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -o) output="$2"; shift ;;
+        https://*) url="$1" ;;
+      esac
+      shift
+    done
+    case "$url" in
+      https://myip.ipip.net) name=cn; body='当前 IP：192.0.2.15  来自于：中国 上海 上海  教育网' ;;
+      https://api.ipify.org) name=intl ;;
+      https://www.cloudflare.com/cdn-cgi/trace) name=gfw; body='ip=192.0.2.15' ;;
+      https://www.google.com/generate_204) name=google ;;
+      https://grok.com/cdn-cgi/trace) name=ai; body=$'h=grok.com\nip=192.0.2.55\nloc=US' ;;
+      https://icanhazip.com)
+        [[ -f "$DATA_DIR/primary-failed" ]] || exit 1
+        name=backup ;;
+      *) echo "$url" >>"$DATA_DIR/unexpected"; return 1 ;;
+    esac
+    : >"$DATA_DIR/$name"
+    if [[ "$name" == cn || "$name" == intl ]]; then
+      for ((n=0; n<100; n++)); do
+        [[ -f "$DATA_DIR/cn" && -f "$DATA_DIR/intl" && -f "$DATA_DIR/gfw" &&
+           -f "$DATA_DIR/google" && -f "$DATA_DIR/ai" ]] && break
+        sleep 0.02
+      done
+      [[ $n -lt 100 && ! -f "$STATUS" && ! -f "$HISTORY" ]] || return 28
+      if [[ "$name" == intl ]]; then
+        printf '0.01|0|0|0.30|000'
+        : >"$DATA_DIR/primary-failed"
+        return 35
+      fi
+    fi
+    if [[ "$name" == google ]]; then printf '0.01|0|0|0.5|000'; return 28; fi
+    printf '%s\n' "$body" >"$output"
+    printf '0.01|0.02|0.03|0.15|200'
+  }
+  probe_clock() { if [[ -f "$DATA_DIR/backup" ]]; then echo 123.50; else echo 123; fi; }
+  main >/dev/null || true
+  check "五路同时启动，单路超时不影响其他线路" "$(awk -F'|' '{print $7 $9 $11 $13 $31}' "$HISTORY")" 11101
+  check "主接口失败后才调用备用，单路累计，整轮按实际时间" "$(awk -F'|' '{print $8,$2}' "$HISTORY")" "0.450000 0.500000"
+  check "各路错误和出口独立汇总" "$(value "$STATUS" google_error)/$(value "$STATUS" ai_ip)/$(value "$STATUS" intl)" "请求超时/192.0.2.55/192.0.2.15"
+  check "只提交一轮，不触发多余接口或遗留临时文件" "$(find "$DATA_DIR" -name '.routes.*' -o -name unexpected -o -name scan.lock)" ""
+  exit "$FAIL"
+) || FAIL=1
+
+# 取消正在进行的检测时，临时目录和锁在子进程退出后清理，不覆盖已有结果。
+(
+  export CC_DATA_DIR="$TEST_DIR/cancel"
+  source "$ROOT/cc-network.sh"
+  echo previous >"$STATUS"
+  curl() {
+    local n
+    echo request >>"$DATA_DIR/requests"
+    for ((n=0; n<100; n++)); do
+      [[ -f "$PROBE_DIR/stop" ]] && break
+      sleep 0.02
+    done
+    return 28
+  }
+  main >/dev/null &
+  scan=$!
+  for ((n=0; n<100; n++)); do
+    [[ -f "$DATA_DIR/requests" && $(grep -c request "$DATA_DIR/requests") == 5 ]] && break
+    sleep 0.02
+  done
+  kill -TERM "$scan" || exit 1
+  rc=0; wait "$scan" || rc=$?
+  check "取消后不再回退，不覆盖已发布快照" "$rc/$(grep -c request "$DATA_DIR/requests")/$(cat "$STATUS")" "143/5/previous"
+  check "取消后无半轮历史、探针目录或锁" "$(find "$DATA_DIR" -name '.routes.*' -o -name network_history -o -name scan.lock)" ""
   exit "$FAIL"
 ) || FAIL=1
 
@@ -117,8 +209,10 @@ apply_timezone() {
 notify() { printf '%s|%s\n' "$1" "$2" >>"$NOTIFY_LOG"; }
 
 run_sample() {
-  main >/dev/null 2>&1
-  return $?
+  local rc=0
+  main >/dev/null 2>&1 || rc=$?
+  trap 'rm -rf "$TEST_DIR"' EXIT
+  return "$rc"
 }
 
 set_sample() {
@@ -147,7 +241,7 @@ check "记录 AI 专线总耗时、成功标记和详情" "$(awk -F'|' 'NR==1 {p
 check "AI 专线只请求一次 trace" "$(cat "$TEST_DIR/web-requests")" "https://grok.com/cdn-cgi/trace"
 check "AI 专线从同一响应获取 IP 和 loc" "$(value "$STATUS" ai)/$(value "$STATUS" ai_ip)/$(value "$STATUS" ai_country)" "可达/192.0.2.33/US"
 check "AI 出口不同不影响三路一致性" "$(value "$STATUS" consistent)" 1
-check "总耗时包含 AI 专线" "$(awk -F'|' 'NR==1 {print $2}' "$HISTORY")" "0.790000"
+check "记录五路并行实际耗时" "$(awk -F'|' 'NR==1 {print ($2 > 0)}' "$HISTORY")" 1
 check "裁掉 24 小时以前记录" "$(grep -c "^${OLD_EPOCH}|" "$HISTORY" || true)" "0"
 
 printf '%s\n' '② 单次接口失败标记复核，稳定基线保留在历史中'
@@ -189,6 +283,7 @@ printf '%s\n' '⑥ 新 IP 连续出现两次后才正式提交并通知'
 set_sample "$NEW_IP" "$NEW_IP" "$NEW_IP"
 run_sample || true
 check "第一次新 IP 仍在复核" "$(value "$STATUS" network)" "verifying"
+check "IP 复核期间确认本轮地区" "$(value "$STATUS" region_state)/$(value "$STATUS" timezone_ip)" "ok/$NEW_IP"
 check "快照展示本轮新 IP" "$(value "$STATUS" gfw)" "$NEW_IP"
 check "基线仍是旧 IP" "$(cat "$STATE")" "$OLD_IP|1"
 check "第一次不通知" "$(notification_count)" "0"
@@ -231,12 +326,11 @@ printf '%s\n' '⑩ 同一 IP 的时区变化连续两次才接受'
 STABLE_TIMEZONE="America/Los_Angeles"
 SNAP_GFWTZ="America/Los_Angeles"
 PENDING_TIMEZONE=""; PENDING_TZ_COUNT=0; TIMEZONE_DETAIL=""
-confirm_timezone_candidate "$NEW_IP" "$NEW_IP" "America/New_York" || true
-check "第一次时区跳变沿用旧值" "$CONFIRMED_TIMEZONE" "America/Los_Angeles"
+confirm_timezone_candidate "America/New_York" || true
+check "第一次时区跳变保留历史基线" "$STABLE_TIMEZONE" "America/Los_Angeles"
 check "记录时区候选 1/2" "$PENDING_TZ_COUNT" "1"
 check "给出时区复核提示" "$(echo "$TIMEZONE_DETAIL" | grep -c '复核中')" "1"
-confirm_timezone_candidate "$NEW_IP" "$NEW_IP" "America/New_York" || true
-check "第二次相同结果才接受" "$CONFIRMED_TIMEZONE" "America/New_York"
+confirm_timezone_candidate "America/New_York" || true
 check "更新稳定时区" "$STABLE_TIMEZONE" "America/New_York"
 check "时区候选计数清零" "$PENDING_TZ_COUNT" "0"
 
@@ -247,8 +341,8 @@ set_sample "" "" "$TZ_ONLY_IP"
 MOCK_TZ="America/New_York"
 MOCK_CURRENT_TZ="America/Los_Angeles"
 run_sample || true
-check "第一次权威出口变化只复核" "$(value "$STATUS" timezone_ip)" "$NEW_IP"
-check "记录权威出口确认 1/2" "$(value "$PROBE_STATE" pending_timezone_ip_count)" "1"
+check "第一次时区变化保留历史地址" "$(value "$STATUS" timezone_ip)" "$NEW_IP"
+check "记录时区确认 1/2" "$(value "$PROBE_STATE" pending_timezone_count)" "1"
 check "第一次不修改系统时区" "$MOCK_CURRENT_TZ" "America/Los_Angeles"
 run_sample || true
 check "第二次独立确认权威出口" "$(value "$STATUS" timezone_ip)" "$TZ_ONLY_IP"
@@ -323,6 +417,28 @@ check "第三路失败，地区待确认" "$(value "$STATUS" region_state)" unkn
 check "地区失败保留确认时间供历史参考" "$([[ -n "$(value "$STATUS" region_last_success)" ]] && echo yes)" yes
 check "上述检测不改系统时区" "$MOCK_CURRENT_TZ" Asia/Taipei
 
+printf '%s\n' '⑯-A 不同出口连续返回同一新时区，地区独立确认，出口不提前提交'
+MOCK_TZ=Asia/Tokyo
+set_sample "$OLD_IP" "$OLD_IP" "$OLD_IP"
+run_sample || true
+check "新时区只出现一次时仍复核" "$(value "$STATUS" region_state)/$(value "$STATUS" timezone_confirm_count)" verifying/1
+MOCK_TZ=""
+run_sample || true
+check "时区查询失败打断连续计数" "$(value "$STATUS" region_state)/$(value "$STATUS" timezone_confirm_count)" unknown/0
+BASELINE=$(cat "$STATE"); NOTICES=$(notification_count)
+MOCK_TZ=Asia/Tokyo
+set_sample "$NEW_IP" "$NEW_IP" "2001:db8::5"
+run_sample || true
+check "恢复后重新计算时区确认次数" "$(value "$STATUS" region_state)/$(value "$STATUS" timezone_confirm_count)" verifying/1
+set_sample "$NEW_IP" "$NEW_IP" "$NEW_IP"
+run_sample || true
+check "跨协议轮换 IP 仍可连续确认东京" "$(value "$STATUS" region_state)/$(value "$STATUS" gfwtz)/$(value "$STATUS" timezone_ip)" "ok/Asia/Tokyo/$NEW_IP"
+check "地区确认时 IP 独立复核" "$(value "$STATUS" network)/$(value "$STATUS" confirm_count)" verifying/1
+set_sample "$NEW_IP" "$NEW_IP" "2001:db8::6"
+run_sample || true
+check "继续换 IP 仍显示东京" "$(value "$STATUS" region_state)/$(value "$STATUS" gfwtz)/$(value "$STATUS" timezone_ip)" "ok/Asia/Tokyo/2001:db8::6"
+check "轮换期间不更新 IP 基线或通知" "$(cat "$STATE")/$(notification_count)" "$BASELINE/$NOTICES"
+
 printf '%s\n' '⑰ 手动等待检测锁，后台仍跳过'
 (
   WAIT_FOR_LOCK=1
@@ -334,6 +450,22 @@ printf '%s\n' '⑰ 手动等待检测锁，后台仍跳过'
 ) || FAIL=1
 
 printf '%s\n' '⑱ 六秒慢响应允许成功，使用真实参数解析的离线桩'
+(
+  curl() {
+    while [[ "$1" != -o ]]; do shift; done
+    if [[ "${!#}" == https://primary.test/ip ]]; then
+      printf '0.01|0|0|0.50|000'
+      return 35
+    fi
+    echo "192.0.2.10" >"$2"
+    printf '0.01|0.1|0.2|0.25|200'
+  }
+  result=$(get_first_ip https://primary.test/ip https://backup.test/ip) || exit 1
+  check "TLS 失败后继续尝试备用接口并累计耗时" "$result" "192.0.2.10|0.01|0.1|0.2|0.750000|200"
+  result=$(get_first_ip https://primary.test/ip) && exit 1
+  check "保留实际 curl 错误码和失败耗时" "$result" "?|0|0|0|0.500000|000|primary.test 网络请求失败（curl 35）"
+  exit "$FAIL"
+) || FAIL=1
 (
   curl() {
     local connect=0 maximum=0 output=""
@@ -393,7 +525,8 @@ check "失败只计入 AI 专线" "$(awk -F'|' 'END {print $7 $9 $11 $13 $31}' "
 check "出口仍然完整" "$(value "$STATUS" network)/$(value "$STATUS" region_state)/$(value "$STATUS" probe_complete)" "ok/ok/1"
 for MOCK_TRACE in $'h=grok.com\nip=999.0.0.1\nloc=US' $'h=grok.com\nip=192.0.2.1\ncolo=IAD' \
                   $'h=grok.com\nip=192.0.2.1\nloc=USA' $'h=grok.com\nip=192.0.2.1\nloc=US\nloc=JP'; do
-  run_web_route AI grok_trace
+  rc=0; payload=$(grok_trace) || rc=$?
+  parse_web_route AI "$rc" "$payload"
   check "拒绝地址或国家无效的 trace" "$AI_OK/$AI_IP/$AI_COUNTRY" "0/?/?"
 done
 MOCK_TRACE=$'h=grok.com\nip=2001:0DB8::1\nloc=JP\n'; MOCK_AI_CODE=302

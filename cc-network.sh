@@ -27,6 +27,7 @@ STATUS="$DATA_DIR/status"             # 给菜单栏 App 读取的快照（key=v
 PROBE_STATE="$DATA_DIR/probe_state"   # 网络波动计数和待确认候选
 HISTORY="$DATA_DIR/network_history"    # 最近 24 小时分路成功状态与耗时
 LOCK_DIR="$DATA_DIR/scan.lock"        # mkdir 原子锁，避免多个检测任务并发写状态
+PROBE_DIR=""                         # EXIT 清理时函数局部变量可能已失效，保留本轮私有目录
 CONFIRM_REQUIRED=2
 LOCK_TTL=300
 HISTORY_WINDOW=86400
@@ -133,8 +134,6 @@ write_probe_state() {
     echo "stable_timezone=$STABLE_TIMEZONE"
     echo "region_last_success=${REGION_LAST_SUCCESS:-}"
     echo "timezone_ip=$TIMEZONE_IP"
-    echo "pending_timezone_ip=$PENDING_TIMEZONE_IP"
-    echo "pending_timezone_ip_count=$PENDING_TIMEZONE_IP_COUNT"
     echo "pending_timezone=$PENDING_TIMEZONE"
     echo "pending_timezone_count=$PENDING_TZ_COUNT"
   } >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
@@ -192,7 +191,6 @@ load_probe_state() {
   STABLE_IP=""; STABLE_CONSISTENT=""; FAILURE_COUNT=0; PENDING_KEY=""; PENDING_COUNT=0
   REGION_STATE=unknown; REGION_LAST_SUCCESS=""; TIMEZONE_ALLOWED=0
   NETWORK_STATE="ok"; LAST_SUCCESS=""; STABLE_TIMEZONE=""; TIMEZONE_IP=""
-  PENDING_TIMEZONE_IP=""; PENDING_TIMEZONE_IP_COUNT=0
   PENDING_TIMEZONE=""; PENDING_TZ_COUNT=0; TIMEZONE_DETAIL=""
   local k v
   if [[ -f "$PROBE_STATE" ]]; then
@@ -203,8 +201,6 @@ load_probe_state() {
         pending_count) PENDING_COUNT="$v" ;; network) NETWORK_STATE="$v" ;;
         last_success) LAST_SUCCESS="$v" ;; region_last_success) REGION_LAST_SUCCESS="$v" ;;
         stable_timezone) STABLE_TIMEZONE="$v" ;; timezone_ip) TIMEZONE_IP="$v" ;;
-        pending_timezone_ip) PENDING_TIMEZONE_IP="$v" ;;
-        pending_timezone_ip_count) PENDING_TIMEZONE_IP_COUNT="$v" ;;
         pending_timezone) PENDING_TIMEZONE="$v" ;;
         pending_timezone_count) PENDING_TZ_COUNT="$v" ;;
       esac
@@ -212,7 +208,6 @@ load_probe_state() {
   fi
   [[ "$FAILURE_COUNT" =~ ^[0-9]+$ ]] || FAILURE_COUNT=0
   [[ "$PENDING_COUNT" =~ ^[0-9]+$ ]] || PENDING_COUNT=0
-  [[ "$PENDING_TIMEZONE_IP_COUNT" =~ ^[0-9]+$ ]] || PENDING_TIMEZONE_IP_COUNT=0
   [[ "$PENDING_TZ_COUNT" =~ ^[0-9]+$ ]] || PENDING_TZ_COUNT=0
 
   # 从旧版本升级时没有 probe_state；用既有 last_state/status 建立有效基线，避免首次失败清空 IP。
@@ -304,7 +299,8 @@ get_first_ip() {
   local url ip body_file metrics connect tls ttfb total code city=""
   local accumulated="0" last_code="000" rc errors="" reason body
   for url in "$@"; do
-    body_file=$(mktemp "$DATA_DIR/.https-probe.XXXXXX") || return 1
+    [[ -n "$PROBE_DIR" && -f "$PROBE_DIR/stop" ]] && return 1
+    body_file=$(mktemp "${PROBE_DIR:-$DATA_DIR}/.https-probe.XXXXXX") || return 1
     rc=0
     metrics=$($CURL -o "$body_file" \
       -w '%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{http_code}' \
@@ -340,7 +336,7 @@ get_first_ip() {
       7) reason="连接失败" ;;
       0) if [[ "$code" == 2?? ]]; then reason="地址解析失败"; else reason="HTTP $code"; fi ;;
       22) reason="HTTP $code" ;;
-      *) reason="网络请求失败（curl $rc）" ;;
+      *) reason="网络请求失败（curl ${rc}）" ;;
     esac
     local host="${url#https://}"
     errors="${errors:+${errors}、}${host%%/*} ${reason}"
@@ -388,7 +384,7 @@ google_reachable() {
 # 同一次请求采集 HTTPS 耗时及 Grok 看到的出口。loc 是出口国家，colo 是边缘机房。
 grok_trace() {
   local body metrics rc=0 trace ip country
-  body=$(mktemp "$DATA_DIR/.ai.XXXXXX") || return 1
+  body=$(mktemp "${PROBE_DIR:-$DATA_DIR}/.ai.XXXXXX") || return 1
   # OpenAI 备选 https://chatgpt.com/cdn-cgi/trace（切换时同步校验 h=chatgpt.com）
   metrics=$(curl -q -fsS --connect-timeout 10 --max-time 12 --max-filesize 4096 -o "$body" \
     -w '%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{http_code}' \
@@ -421,9 +417,9 @@ grok_trace() {
 }
 
 # Google 和 AI 专线独立记录连通性，不参与三路出口判定。
-run_web_route() {
-  local prefix="$1" func="$2" payload rc=0 connect tls ttfb total code error ip country
-  payload=$("$func") || rc=$?
+parse_web_route() {
+  local prefix="$1" rc="$2" payload="$3" connect tls ttfb total code error ip country
+  [[ -n "$payload" || "$rc" != 0 ]] || rc=1
   IFS='|' read -r connect tls ttfb total code error ip country <<<"$payload"
   if [[ "$prefix" == AI ]]; then
     AI_IP="${ip:-?}"
@@ -447,9 +443,8 @@ run_web_route() {
 }
 
 # 解析单路探测结果并写入统一指标变量；测试桩只返回 IP 时也保持兼容。
-run_ip_route() {
-  local prefix="$1" func="$2" payload="" rc=0 ip connect tls ttfb total code error="" city=""
-  payload=$($func) || rc=$?
+parse_ip_route() {
+  local prefix="$1" rc="$2" payload="$3" ip connect tls ttfb total code error="" city=""
   if [[ "$payload" == *'|'* ]]; then
     IFS='|' read -r ip connect tls ttfb total code error city <<<"$payload"
   else
@@ -460,18 +455,20 @@ run_ip_route() {
   fi
   printf -v "${prefix}_CITY" '%s' "$city"
   printf -v "${prefix}_ERROR" '%s' "$error"
-  printf -v ROUTE_IP '%s' "$ip"
+  printf -v "${prefix}_IP" '%s' "$ip"
+  printf -v "${prefix}_OK" '%s' "$((rc == 0))"
   printf -v "${prefix}_CONNECT_SECONDS" '%s' "$(normal_decimal "$connect")"
   printf -v "${prefix}_TLS_SECONDS" '%s' "$(normal_decimal "$tls")"
   printf -v "${prefix}_TTFB_SECONDS" '%s' "$(normal_decimal "$ttfb")"
   printf -v "${prefix}_SECONDS" '%s' "$(normal_decimal "$total")"
   [[ "$code" =~ ^[0-9]{3}$ ]] || code=0
   printf -v "${prefix}_HTTP_CODE" '%s' "$code"
-  [[ $rc -eq 0 ]]
 }
 
 # 用 IANA 时区库文件校验时区合法（无需 sudo）。
-is_valid_timezone() { [[ -f "/usr/share/zoneinfo/$1" ]]; }
+is_valid_timezone() {
+  [[ "$1" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)+$ && -f "/usr/share/zoneinfo/$1" ]]
+}
 
 # 读当前系统时区：/etc/localtime 软链，无需 sudo。
 current_timezone() {
@@ -484,19 +481,17 @@ current_timezone() {
 ip_timezone() {
   local ip="$1" tz response city
   response=$($CURL "https://ipinfo.io/${ip}/json" 2>/dev/null)
-  tz=$(grep -Eo '"timezone"[[:space:]]*:[[:space:]]*"[^"]+"' <<<"$response" \
-        | grep -Eo '[A-Za-z_]+/[A-Za-z_/]+' | head -1)
-  if [[ "$tz" == */* ]]; then
+  tz=$(/usr/bin/plutil -extract timezone raw -expect string -o - - <<<"$response" 2>/dev/null) || tz=""
+  if is_valid_timezone "$tz"; then
     city=$(json_city <<<"$response") || city=""
     printf '%s|%s\n' "$tz" "$city"
     return 0
   fi
   tz=$($CURL "https://ipapi.co/${ip}/timezone" 2>/dev/null)
-  [[ "$tz" == */* ]] && { echo "$tz"; return 0; }
+  is_valid_timezone "$tz" && { echo "$tz"; return 0; }
   tz=$($CURL "https://ipwho.is/${ip}?fields=timezone" 2>/dev/null \
-        | grep -Eo '"id"[[:space:]]*:[[:space:]]*"[^"]+"' \
-        | grep -Eo '[A-Za-z_]+/[A-Za-z_/]+' | head -1)
-  [[ "$tz" == */* ]] && { echo "$tz"; return 0; }
+        | /usr/bin/plutil -extract timezone.id raw -expect string -o - - 2>/dev/null) || tz=""
+  is_valid_timezone "$tz" && { echo "$tz"; return 0; }
   return 1
 }
 
@@ -528,7 +523,7 @@ apply_timezone() {
     log "[dry-run] 将把系统时区: $current -> $target"; return 0
   fi
   if [[ "$MODE" != "apply" || "$REPAIR_CONFIRMED" != "1" ]]; then
-    log "仅检测：建议时区 $target，保留当前系统时区 $current"; return 0
+    log "仅检测：建议时区 ${target}，保留当前系统时区 $current"; return 0
   fi
   if set_timezone "$target"; then
     log "已切换系统时区: $current -> $target"
@@ -544,34 +539,19 @@ set_timezone() {
   cc_admin /usr/sbin/systemsetup -settimezone "$tz"
 }
 
-# 同一个已确认出口 IP 的时区不应在几分钟内跨洲跳变。第三方情报源单次
-# 返回不同结果时先沿用上次时区，连续两次相同才接受；确认的新 IP 则立即采用。
+# 地区只比较连续取得的 IANA 时区。IP 可轮换，出口基线和告警仍由 confirm_or_commit_probe 复核。
 confirm_timezone_candidate() {
-  local tz_ip="$1" previous_ip="$2" candidate="$3"
-  local baseline="$STABLE_TIMEZONE"
-  [[ "$baseline" == */* ]] || baseline="$SNAP_GFWTZ"
-  CONFIRMED_TIMEZONE="$candidate"
-  TIMEZONE_DETAIL=""
-
-  if [[ "$candidate" != */* ]]; then
-    if [[ "$tz_ip" == "$previous_ip" && "$baseline" == */* ]]; then
-      CONFIRMED_TIMEZONE="$baseline"
-    fi
-    return 0
-  fi
-
-  if [[ "$tz_ip" == "$previous_ip" && "$baseline" == */* && "$candidate" != "$baseline" ]]; then
+  local candidate="$1"
+  if is_valid_timezone "$STABLE_TIMEZONE" && [[ "$candidate" != "$STABLE_TIMEZONE" ]]; then
     if [[ "$PENDING_TIMEZONE" == "$candidate" ]]; then
       PENDING_TZ_COUNT=$(( PENDING_TZ_COUNT + 1 ))
     else
       PENDING_TIMEZONE="$candidate"
       PENDING_TZ_COUNT=1
     fi
-
     if [[ $PENDING_TZ_COUNT -lt $CONFIRM_REQUIRED ]]; then
-      CONFIRMED_TIMEZONE="$baseline"
       TIMEZONE_DETAIL="时区变化复核中：${candidate}（${PENDING_TZ_COUNT}/${CONFIRM_REQUIRED}）"
-      log "⏳ 同一出口 IP 的时区变化待确认：${baseline} -> ${candidate}（${PENDING_TZ_COUNT}/${CONFIRM_REQUIRED}），暂不修改系统时区"
+      log "⏳ 出口时区变化待确认：${STABLE_TIMEZONE} -> ${candidate}（${PENDING_TZ_COUNT}/${CONFIRM_REQUIRED}）"
       return 1
     fi
   fi
@@ -582,34 +562,12 @@ confirm_timezone_candidate() {
   return 0
 }
 
-
-# 第三路独立确认出口时区，辅助接口波动不影响建议。修改系统时区仍需本次确认。
+# 每轮直接查询第三路本次地址。同一时区换 IP 时也必须拿到新地址的有效结果。
 sync_timezone_from_gfw() {
-  local candidate_ip="$1" previous_ip="$TIMEZONE_IP" raw_timezone="" target_timezone="" country=""
-  is_ip "$candidate_ip" || return 1
-
-  if [[ -n "$previous_ip" && "$candidate_ip" != "$previous_ip" ]]; then
-    if [[ "$PENDING_TIMEZONE_IP" == "$candidate_ip" ]]; then
-      PENDING_TIMEZONE_IP_COUNT=$(( PENDING_TIMEZONE_IP_COUNT + 1 ))
-    else
-      PENDING_TIMEZONE_IP="$candidate_ip"
-      PENDING_TIMEZONE_IP_COUNT=1
-    fi
-    if [[ $PENDING_TIMEZONE_IP_COUNT -lt $CONFIRM_REQUIRED ]]; then
-      REGION_STATE=verifying
-      TIMEZONE_DETAIL="时区权威出口变化复核中：${candidate_ip}（${PENDING_TIMEZONE_IP_COUNT}/${CONFIRM_REQUIRED}）"
-      log "⏳ Cloudflare 出口变化待确认：${previous_ip} -> ${candidate_ip}（${PENDING_TIMEZONE_IP_COUNT}/${CONFIRM_REQUIRED}），暂不修改系统时区"
-      return 1
-    fi
-  else
-    PENDING_TIMEZONE_IP=""
-    PENDING_TIMEZONE_IP_COUNT=0
-  fi
-
-  local location
+  local candidate_ip="$1" target_timezone country location
   location=$(ip_timezone "$candidate_ip") || location=""
-  IFS='|' read -r raw_timezone GFW_CITY <<<"$location"
-  if [[ "$raw_timezone" != */* ]]; then
+  IFS='|' read -r target_timezone GFW_CITY <<<"$location"
+  if ! is_valid_timezone "$target_timezone"; then
     REGION_STATE=unknown
     PENDING_TIMEZONE=""; PENDING_TZ_COUNT=0
     TIMEZONE_DETAIL="本轮出口时区查询失败；已确认时区仅供历史参考"
@@ -617,20 +575,15 @@ sync_timezone_from_gfw() {
     return 1
   fi
 
-  if ! confirm_timezone_candidate "$candidate_ip" "$previous_ip" "$raw_timezone"; then
+  if ! confirm_timezone_candidate "$target_timezone"; then
     REGION_STATE=verifying
     return 1
   fi
-
-  target_timezone="$CONFIRMED_TIMEZONE"
-  [[ "$target_timezone" == */* ]] || return 1
 
   # IP 与 IANA 时区作为一对提交，避免新 IP 已写入但时区情报尚未就绪。
   TIMEZONE_IP="$candidate_ip"
   REGION_STATE=ok
   REGION_LAST_SUCCESS=$(date '+%Y-%m-%d %H:%M:%S')
-  PENDING_TIMEZONE_IP=""
-  PENDING_TIMEZONE_IP_COUNT=0
   log "  时区权威出口 ${TIMEZONE_IP} 对应 IANA 时区: ${target_timezone}"
 
   country=$(ip_country "$candidate_ip") || country=""
@@ -754,25 +707,53 @@ confirm_or_commit_probe() {
   [[ "$gfwtz" == */* ]]
 }
 
+# 第 2 列记录五路探针从启动到全部完成的实际耗时，不含后续时区查询。
+probe_clock() {
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.6f", clock_gettime(CLOCK_MONOTONIC)'
+}
+
+# 子进程只输出自己的探测结果。所有线路启动以后再等待，单路内部仍由 get_first_ip 顺序回退。
+probe_routes() {
+  local start end probe i rc payload
+  local -a probes=(ip_china ip_intl ip_gfw google_reachable grok_trace)
+  local -a pids codes
+  PROBE_DIR=$(mktemp -d "$DATA_DIR/.routes.XXXXXX") || { log "无法创建线路检测临时目录"; return 1; }
+  start=$(probe_clock)
+  for probe in "${probes[@]}"; do
+    "$probe" >"$PROBE_DIR/$probe" &
+    pids+=("$!")
+  done
+  for i in "${!pids[@]}"; do
+    rc=0
+    wait "${pids[i]}" || rc=$?
+    codes[i]=$rc
+  done
+  end=$(probe_clock)
+  PROBE_SECONDS=$(awk -v start="$start" -v end="$end" 'BEGIN { printf "%.6f", end-start }')
+
+  # 只在父进程解析结果，保留各路独立的退出码，包括超时和部分失败。
+  for i in "${!probes[@]}"; do
+    probe="${probes[i]}"
+    rc="${codes[i]}"
+    payload=$(<"$PROBE_DIR/$probe") || rc=1
+    case "$probe" in
+      ip_china)         parse_ip_route CN "$rc" "$payload" ;;
+      ip_intl)          parse_ip_route INTL "$rc" "$payload" ;;
+      ip_gfw)           parse_ip_route GFW "$rc" "$payload" ;;
+      google_reachable) parse_web_route GOOGLE "$rc" "$payload" ;;
+      grok_trace)       parse_web_route AI "$rc" "$payload" ;;
+    esac
+  done
+}
+
 main_locked() {
-  log "开始三路出口 IP 一致性检测（HTTPS/TCP）..."
-  local ai="不可达"
-
-  if run_ip_route CN ip_china; then CN_OK=1; else CN_OK=0; fi
-  cn="$ROUTE_IP"
-  if run_ip_route INTL ip_intl; then INTL_OK=1; else INTL_OK=0; fi
-  intl="$ROUTE_IP"
-  if run_ip_route GFW ip_gfw; then GFW_OK=1; else GFW_OK=0; fi
-  gfw="$ROUTE_IP"
-
-  run_web_route GOOGLE google_reachable
-  if [[ $GOOGLE_OK == 1 ]]; then goog="可达"; else goog="不可达"; fi
-  run_web_route AI grok_trace
+  log "开始三路出口 IP 一致性检测（五路 HTTPS/TCP 并行）..."
+  probe_routes || return 1
+  local cn="$CN_IP" intl="$INTL_IP" gfw="$GFW_IP" goog="不可达" ai="不可达"
+  [[ $GOOGLE_OK == 1 ]] && goog="可达"
   [[ $AI_OK == 1 ]] && ai="可达"
 
-  PROBE_SECONDS=$(awk -v a="$CN_SECONDS" -v b="$INTL_SECONDS" -v c="$GFW_SECONDS" -v d="$GOOGLE_SECONDS" -v e="$AI_SECONDS" \
-    'BEGIN { printf "%.6f", a + b + c + d + e }')
-
+  log "  五路并行探测耗时 ${PROBE_SECONDS}s"
   log "  国内视角 : ${cn:-获取失败}（HTTPS total ${CN_SECONDS}s, TCP ${CN_CONNECT_SECONDS}s, TLS ${CN_TLS_SECONDS}s, TTFB ${CN_TTFB_SECONDS}s, HTTP ${CN_HTTP_CODE}）"
   log "  国外视角 : ${intl:-获取失败}（HTTPS total ${INTL_SECONDS}s, TCP ${INTL_CONNECT_SECONDS}s, TLS ${INTL_TLS_SECONDS}s, TTFB ${INTL_TTFB_SECONDS}s, HTTP ${INTL_HTTP_CODE}）"
   log "  Cloudflare: ${gfw:-获取失败}（HTTPS total ${GFW_SECONDS}s, TCP ${GFW_CONNECT_SECONDS}s, TLS ${GFW_TLS_SECONDS}s, TTFB ${GFW_TTFB_SECONDS}s, HTTP ${GFW_HTTP_CODE}）"
@@ -784,7 +765,6 @@ main_locked() {
     sync_timezone_from_gfw "$gfw" || true
   else
     REGION_STATE=unknown
-    PENDING_TIMEZONE_IP=""; PENDING_TIMEZONE_IP_COUNT=0
     PENDING_TIMEZONE=""; PENDING_TZ_COUNT=0
     TIMEZONE_DETAIL="第三路出口查询失败；已确认地区仅供历史参考"
   fi
@@ -805,6 +785,24 @@ main_locked() {
   confirm_or_commit_probe "$gfw" "$consistent"
 }
 
+finish_scan() {
+  if [[ "$PROBE_DIR" == "$DATA_DIR"/.routes.* ]]; then
+    rm -rf "$PROBE_DIR"
+    PROBE_DIR=""
+  fi
+  release_lock
+}
+
+abort_scan() {
+  trap '' INT TERM HUP
+  # 已发出的请求有超时上限；等它们结束，但不再尝试备用接口或提交半轮快照。
+  if [[ -n "$PROBE_DIR" ]]; then
+    : >"$PROBE_DIR/stop"
+    wait
+  fi
+  exit "$1"
+}
+
 main() {
   if ! acquire_lock; then
     [[ "$WAIT_FOR_LOCK" == "1" ]] && return 75
@@ -812,13 +810,14 @@ main() {
   fi
   read_snapshot
   load_probe_state
-  trap 'release_lock' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  trap 'finish_scan' EXIT
+  trap 'abort_scan 130' INT
+  trap 'abort_scan 143' TERM
+  trap 'abort_scan 129' HUP
   main_locked
   local rc=$?
-  release_lock
-  trap - EXIT INT TERM
+  finish_scan
+  trap - EXIT INT TERM HUP
   # 先取得具体目标，再确认。用户考虑期间不持有后台检测锁。
   if [[ "$MODE" == apply && "$TIMEZONE_ALLOWED" == 1 ]]; then
     local original target="$STABLE_TIMEZONE"

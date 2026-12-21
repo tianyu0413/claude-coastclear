@@ -6,7 +6,7 @@ A macOS menu bar tool that checks whether your network exit matches your system 
 
 ## Features
 
-- Three-route exit IP consistency check and a quality chart for five routes, including Cloudflare, Google and the AI route.
+- Exit IP consistency checks across three routes. Five probes run in parallel and update one quality chart for domestic, international, Cloudflare, Google and AI traffic.
 - For the three main routes, the menu shows each exit IP with the city name as returned by an existing check for that address. If no city is available, it shows just the IP without making another request.
 - Exit country, IP type and multi-source IP intelligence, DNS resolution, and IPv6 and WebRTC leak checks.
 - Whether system and browser timezone, region and language match the exit.
