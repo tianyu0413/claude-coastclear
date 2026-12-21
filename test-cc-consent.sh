@@ -48,7 +48,8 @@ assert 'NSApp.terminate(nil)' in quit
 for token in ['--fix','--apply-timezone','defaults write','launchctl','moveItem','UserDefaults.standard.set']:
  assert token not in launch+timer+quit, token
 fix=body('    @objc func runClaudeFix()', '    @objc func runCheck()')
-assert fix.index('guard response == .alertFirstButtonReturn') < fix.index('runScript(["--fix", "--yes"]')
+assert fix.index('guard response == .alertFirstButtonReturn') < fix.index('runScript(["--fix", "--yes", "--approved-plan=" + plan]')
+assert fix.index('--prepare-fix=') < fix.index('alert.runModal()')
 assert 'fm.moveItem' not in s and 'prepareLaunchAgentForRealQuit' not in s
 print('✓ 启动与定时任务仅检测，退出不改启动项，修复在确认之后调用')
 PY

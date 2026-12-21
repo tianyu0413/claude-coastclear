@@ -18,7 +18,7 @@ Claude CoastClear focuses on checking the Claude environment and improves on the
 
 - **Focused on Claude environment checks**: removes the original project's redundant feature that changed the Codex configuration and ran a local proxy automatically at startup. cc no longer changes other apps' settings.
 - **Checks never change system settings**: startup, scheduled checks and quitting are read-only; the timezone no longer follows the exit automatically and is only suggested.
-- **Repairs need confirmation first**: every repair must be confirmed, and administrator authorization is requested only after that; no root daemon and no passwordless sudo. The confirmation dialog shows the results of the last check, so if you have switched proxy nodes since then, run "Re-check" manually before repairing.
+- **Repairs need confirmation first**: every repair must be confirmed, and administrator authorization is requested only after that; no root daemon and no passwordless sudo. A fresh check lists the current and proposed values and any affected network service. If the exit addresses or the plan change before execution, cc stops and asks you to review a new plan.
 - **More reliable results**: the current round is shown separately from history, and failed checks no longer reuse old data as if they succeeded; a temporarily failed score is re-checked once automatically.
 - **More complete checks**: fixes the IPv6 leak check, which never actually ran in the original project, and shows where the address comes from.
 

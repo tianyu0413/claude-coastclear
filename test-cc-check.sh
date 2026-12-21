@@ -19,6 +19,7 @@ ip_country_code() { printf '%s\n' US; }
 
 # 一个"完美环境"的基线，各用例只覆盖自己关心的字段
 base_signals() {
+  unset IP_API_COUNTRY
   COUNTRY=US; COUNTRY2=US; COUNTRY3=US; COUNTRY4=US; COUNTRY_NAME=美国; CITY=LA; ISP=Comcast; ASN=AS7922; LATITUDE=34.0522; LONGITUDE=-118.2437
   INTEL_SOURCES="ip-api:US,ipinfo:US,ipwho:US,ip.sb:US"; INTEL_COUNT=4
   HOSTING=0; PROXY=0
@@ -253,6 +254,20 @@ check "有效来源数" "$INTEL_COUNT" 4
 check "主国家码规范化" "$COUNTRY" US
 check "解析经纬度" "$LATITUDE,$LONGITUDE" "34.0522,-118.2437"
 
+# 删除主来源后，回退的显示值不能再充当一票。
+: >"$TMP/ipapi"; : >"$TMP/ipwho"; : >"$TMP/ipsb"
+SYS_LOCALE=zh_TW; LOCALE_CC=TW
+parse_net; compute_score
+check "单源回退仅显示归属，不能确认区域" "$COUNTRY/$INTEL_COUNT/$COUNTRY_CONFIRMED/$FIXABLE_LOCALE" US/1/0/
+check "单源只计一次" "$(printf '%s\n' "${SIGNALS[@]}" | grep -c '多源情报一致~3~1~仅 1/4')" 1
+printf '%s\n' '{"country_code":"US"}' >"$TMP/ipsb"
+parse_net; compute_score
+check "两个真实来源一致才允许修复" "$INTEL_COUNT/$COUNTRY_CONFIRMED/$FIXABLE_LOCALE" 2/1/US
+printf '%s\n' '{"country_code":"JP"}' >"$TMP/ipsb"
+parse_net; compute_score
+check "回退后来源冲突仍禁止修复" "$COUNTRY_CONFIRMED/$FIXABLE_LOCALE" 0/
+base_signals
+
 echo "㉓ 出口稳定性只统计已确认变化，不统计失败/恢复"
 now=$(date +%s); old=$((now - 90000))
 cat >"$NETWORK_HISTORY" <<EOF
@@ -348,6 +363,37 @@ FORCE_REFRESH=1; refresh_base
 check "手动明确要求新检测并等待锁" "$(cat "$TEST_DATA_DIR/refresh-args")" "--check --wait-lock"
 check "评分读取刷新完成后的新出口" "$GFW_IP/$CONSISTENT/$GFW_TZ" "5.6.7.8/0/Asia/Taipei"
 FORCE_REFRESH=0; TZ_SCRIPT="$SAVED_TZ_SCRIPT"; base_signals
+
+echo "修复计划只允许写入用户确认过的配置"
+(
+  DO_FIX=1; FIX_LOCALE=1; REPAIR_CONFIRMED=1
+  REPAIR_SERVICE=Wi-Fi; NETWORK_STATE=ok; NETWORK_COMPLETE=1
+  SCAN_ID=fixture; SNAPSHOT_ID=fixture; GFW_IP=1.2.3.4
+  printf 'scan_id=fixture\n' >"$STATUS"
+  FIXABLE_TZ=""; FIXABLE_LOCALE=""; FIXABLE_LOCALE_TARGET=""
+  PAC_ON=1; DNS_SCOPE=本地; DNS_VERDICT=正常
+  active_service() { echo "$SERVICE"; }; SERVICE=Wi-Fi
+  cc_admin() { echo "$*" >>"$TEST_DATA_DIR/writes"; }
+  function /usr/sbin/networksetup {
+    if [[ -f "$TEST_DATA_DIR/writes" ]]; then echo 'Enabled: No'; else echo 'Enabled: Yes'; fi
+  }
+  defaults() { echo "$*" >>"$TEST_DATA_DIR/writes"; }
+  show_manual_guide() { :; }
+  APPROVED_PLAN=$(repair_plan "$REPAIR_SERVICE") || exit 1
+  reject_change() {
+    local rc=0
+    apply_fixes >/dev/null || rc=$?
+    [[ "$rc" == 75 && ! -e "$TEST_DATA_DIR/writes" ]] || exit 1
+  }
+  SERVICE=Ethernet; reject_change; SERVICE=Wi-Fi
+  GFW_IP=5.6.7.8; reject_change; GFW_IP=1.2.3.4
+  FIXABLE_LOCALE=JP; FIXABLE_LOCALE_TARGET=en_JP; reject_change
+  FIXABLE_LOCALE=""; FIXABLE_LOCALE_TARGET=""
+  TIMEZONE_ALLOWED=1; FIXABLE_TZ=Asia/Taipei; reject_change
+  FIXABLE_TZ=""; SNAPSHOT_ID=old; reject_change; SNAPSHOT_ID=fixture
+  apply_fixes >/dev/null || exit 1
+  [[ "$(cat "$TEST_DATA_DIR/writes")" == "/usr/sbin/networksetup -setautoproxystate Wi-Fi off" ]] || exit 1
+) && echo "  ✓ 项目、服务、出口或快照变化时拒绝写入，原计划只执行一次" || FAIL=1
 
 echo "㉘ DNS 修复接受 fake-IP，只写入 1.1.1.1（模拟命令，不改系统）"
 dig() { printf '%s\n' "$TEST_DNS_IP"; }

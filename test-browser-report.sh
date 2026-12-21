@@ -38,6 +38,33 @@ struct Dump {
         state["gfwtz"] = "invalid"
         precondition(currentRegionTitle(state, now: 1010) == "地区待确认")
         precondition(currentRegionTitle([:], now: 1010) == "地区待确认")
+        let net = ["network":"ok","consistent":"1","probe_complete":"1","region_state":"ok","probe_epoch":"1000",
+                   "cn":"1.2.3.4","intl":"1.2.3.4","gfw":"1.2.3.4","timezone_ip":"1.2.3.4","gfwtz":"Asia/Taipei","timezone_synced":"1"]
+        var schedule = ExitCheckSchedule()
+        let now = Date(timeIntervalSince1970: 1001)
+        schedule.finish(net, now: now)
+        var changed = net
+        changed["intl"] = "5.6.7.8"
+        precondition(!schedule.shouldStart(net, busy: false, now: now))
+        precondition(!schedule.shouldStart(changed, busy: true, now: now))
+        precondition(schedule.shouldStart(changed, busy: false, now: now))
+        schedule.finish(nil, now: now)
+        precondition(!schedule.shouldStart(changed, busy: false, now: now))
+        precondition(schedule.shouldStart(changed, busy: false, now: now.addingTimeInterval(60)))
+        schedule.finish(changed, now: now)
+        precondition(!schedule.shouldStart(changed, busy: false, now: now))
+        var score = net
+        score["iptz"]="Asia/Taipei"; score["risklevel"]="安全"; score["safeuse"]="1"; score["score"]="100"
+        precondition(SafetyTier.evaluate(net, score, [:], now: 1001) == .safe)
+        precondition(SafetyTier.evaluate(net, score, ["state":"verifying"], now: 1001) == .pending)
+        precondition(SafetyTier.evaluate(net, score, [:], now: 1400) == .pending)
+        score["intl"]="5.6.7.8"
+        precondition(SafetyTier.evaluate(net, score, [:], now: 1001) == .pending)
+        score["intl"]="1.2.3.4"; score["safeuse"]="0"; score["risklevel"]="高风险"
+        for value in ["90","94","97"] {
+            score["score"]=value
+            precondition(SafetyTier.evaluate(net, score, [:], now: 1001) == .unsafe)
+        }
         var retry = ScoreReviewRetry()
         let record = ["state": "verifying", "time": "fixture", "failure_count": "1", "candidate_score": "96", "detail": "anthropic.com 超时"]
         retry.observe(record, now: 1000)
@@ -135,6 +162,8 @@ final class BridgeIntegration {
     private var bridge: BrowserBridge?
     private var baseURL: URL?
     private var finished = false
+    private var callbacks = [Bool]()
+    private let early = CommandLine.arguments.contains("--early")
     private let output: String
 
     init(output: String) { self.output = output }
@@ -142,6 +171,8 @@ final class BridgeIntegration {
     func start() {
         bridge = BrowserBridge(outPath: output, collected: { [weak self] ok in
             guard let self else { return }
+            self.callbacks.append(ok)
+            if self.early { return }
             guard ok else { self.fail("collection callback failed"); return }
             self.bridge?.publishReport([
                 "ready": true, "version": "selftest",
@@ -152,6 +183,8 @@ final class BridgeIntegration {
             ])
         }, cleanedUp: { [weak self] in
             guard let self else { return }
+            guard self.callbacks == [!self.early] else { self.fail("unexpected callbacks"); return }
+            if self.early { self.succeed(); return }
             guard FileManager.default.fileExists(atPath: self.output),
                   let text = try? String(contentsOfFile: self.output, encoding: .utf8),
                   text.contains("tz=America/Los_Angeles") else {
@@ -177,6 +210,13 @@ final class BridgeIntegration {
             guard let self, error == nil, let data, let html = String(data: data, encoding: .utf8),
                   html.contains("Claude 完整环境体检"), (response as? HTTPURLResponse)?.statusCode == 200 else {
                 self?.fail("GET page failed"); return
+            }
+            if self.early {
+                var close = URLRequest(url: self.endpoint("/close"))
+                close.httpMethod = "POST"
+                close.httpBody = Data()
+                URLSession.shared.dataTask(with: close).resume()
+                return
             }
             var request = URLRequest(url: self.endpoint("/r"))
             request.httpMethod = "POST"
@@ -229,6 +269,8 @@ struct BridgeTest {
 SWIFT
 swiftc "$TMP_DIR/StatusApp.swift" "$TMP_DIR/BridgeTest.swift" -o "$TMP_DIR/bridge-test" -framework Cocoa -framework WebKit
 "$TMP_DIR/bridge-test" "$TMP_DIR/browser_signals" >"$TMP_DIR/bridge-output"
+"$TMP_DIR/bridge-test" "$TMP_DIR/early_signals" --early >"$TMP_DIR/early-output"
+check "提前关闭报告只回调一次采集失败" "$(grep -c 'bridge integration passed' "$TMP_DIR/early-output" || true)" 1
 
 printf '%s\n' '① Swift、JavaScript 与 localhost Bridge 可运行'
 check "报告页 Swift 编译" "$([[ -x "$TMP_DIR/dump" ]] && echo yes)" yes

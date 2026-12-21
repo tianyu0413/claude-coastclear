@@ -80,6 +80,8 @@ write_status() {
   fi
   {
     echo "probe_epoch=$(date +%s)"
+    echo "scan_id=${CC_SCAN_ID:-}"
+    echo "timezone_allowed=${TIMEZONE_ALLOWED:-0}"
     echo "time=$(date '+%Y-%m-%d %H:%M:%S')"
     echo "consistent=$consistent"
     echo "ipv4_state=$(family_state 4)"
@@ -180,7 +182,7 @@ read_snapshot() {
 
 load_probe_state() {
   STABLE_IP=""; STABLE_CONSISTENT=""; FAILURE_COUNT=0; PENDING_KEY=""; PENDING_COUNT=0
-  REGION_STATE=unknown; REGION_LAST_SUCCESS=""
+  REGION_STATE=unknown; REGION_LAST_SUCCESS=""; TIMEZONE_ALLOWED=0
   NETWORK_STATE="ok"; LAST_SUCCESS=""; STABLE_TIMEZONE=""; TIMEZONE_IP=""
   PENDING_TIMEZONE_IP=""; PENDING_TIMEZONE_IP_COUNT=0
   PENDING_TIMEZONE=""; PENDING_TZ_COUNT=0; TIMEZONE_DETAIL=""
@@ -556,7 +558,8 @@ sync_timezone_from_gfw() {
     return 0
   fi
 
-  if [[ "$MODE" == "apply" && "$REPAIR_CONFIRMED" == "1" || "$MODE" == "dryrun" ]]; then
+  TIMEZONE_ALLOWED=1
+  if [[ "$MODE" == "dryrun" ]]; then
     apply_timezone "$target_timezone" || true
   else
     TIMEZONE_DETAIL="仅检测：出口时区 ${target_timezone}；系统时区保留不变，修复需手动确认"
@@ -732,9 +735,6 @@ main_locked() {
 }
 
 main() {
-  if [[ "$MODE" == "apply" ]]; then
-    cc_confirm "允许本次按检测到的出口修改系统时区？" || return 1
-  fi
   if ! acquire_lock; then
     [[ "$WAIT_FOR_LOCK" == "1" ]] && return 75
     return 0
@@ -748,6 +748,18 @@ main() {
   local rc=$?
   release_lock
   trap - EXIT INT TERM
+  # 先取得具体目标，再确认。用户考虑期间不持有后台检测锁。
+  if [[ "$MODE" == apply && "$TIMEZONE_ALLOWED" == 1 ]]; then
+    local original target="$STABLE_TIMEZONE"
+    original=$(current_timezone)
+    [[ "$original" != "$target" ]] || return 0
+    is_valid_timezone "$target" || return 1
+    cc_confirm "确认修改系统时区 ${original} → ${target}（出口 ${TIMEZONE_IP}）？" || return 1
+    read_snapshot
+    [[ "$SNAP_GFW" == "$TIMEZONE_IP" && "$SNAP_GFWTZ" == "$target" && "$(current_timezone)" == "$original" ]] || return 75
+    apply_timezone "$target"
+    return $?
+  fi
   return $rc
 }
 

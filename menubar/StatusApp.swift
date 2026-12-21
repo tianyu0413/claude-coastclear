@@ -334,13 +334,63 @@ final class NetworkHistoryView: NSView {
     }
 }
 
+func exitKey(_ snapshot: [String: String]) -> String {
+    ["cn", "intl", "gfw"].map { snapshot[$0] ?? "?" }.joined(separator: "|")
+}
+
+enum SafetyTier: String {
+    case pending, safe, warn, unsafe
+
+    static func evaluate(_ network: [String: String], _ score: [String: String],
+                         _ review: [String: String], now: TimeInterval = Date().timeIntervalSince1970) -> SafetyTier {
+        guard network["network"] == "ok", network["probe_complete"] == "1",
+              let epoch = Double(network["probe_epoch"] ?? ""), (0...300).contains(now - epoch),
+              review["state"] != "verifying", exitKey(network) == exitKey(score),
+              score["network"] == "ok", score["risklevel"] != "待确认",
+              let value = Int(score["score"] ?? "") else { return .pending }
+        if score["risklevel"] == "高风险" || score["risklevel"] == "极高风险" ||
+            network["consistent"] == "0" || score["consistent"] == "0" { return .unsafe }
+        guard network["consistent"] == "1", score["consistent"] == "1",
+              network["region_state"] == "ok", currentRegionTitle(network, now: now) != "地区待确认",
+              network["gfwtz"] == score["iptz"] else { return .pending }
+        guard score["risklevel"] == "安全" else { return .warn }
+        guard score["safeuse"] == "1", value >= 90, network["timezone_synced"] == "1" else { return .pending }
+        return .safe
+    }
+}
+
+// 只记录已完成的出口。忙时保留基线，空闲后从最新网络快照决定是否补测。
+struct ExitCheckSchedule {
+    var lastCompletedExit = ""
+    private var retryAfter = Date.distantPast
+
+    func shouldStart(_ snapshot: [String: String], busy: Bool, now: Date = Date()) -> Bool {
+        guard !busy, now >= retryAfter, snapshot["network"] == "ok", snapshot["probe_complete"] == "1",
+              let stamp = Double(snapshot["probe_epoch"] ?? ""),
+              (0...300).contains(now.timeIntervalSince1970 - stamp) else { return false }
+        return exitKey(snapshot) != lastCompletedExit
+    }
+
+    mutating func finish(_ result: [String: String]?, now: Date = Date()) {
+        if let result, result["network"] == "ok", result["probe_complete"] == "1" {
+            lastCompletedExit = exitKey(result)
+            retryAfter = .distantPast
+        } else {
+            lastCompletedExit = ""
+            retryAfter = now.addingTimeInterval(60)
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var uiTimer: Timer?
     var scanTimer: Timer?
     var scanProcess: Process?   // 同一时间只允许一个出口检测，避免旧结果覆盖新结果
     var scoreReview = ScoreReviewRetry(attemptedKey: UserDefaults.standard.string(forKey: "scoreReviewAttemptedKey") ?? "")
-    var lastExitIP = ""      // 出口 IP 变化时才重跑 Claude 环境体检
+    var exitSchedule = ExitCheckSchedule()
+    // 已发布的报告可继续被浏览器读取，不占用下一次检测。
+    var publishedReports: [UUID: BrowserBridge] = [:]
     var probe: BrowserProbe?
     var bridge: BrowserBridge?
     var phase: String?          // 非 nil = 正在检测(内部分两步，不暴露给用户)
@@ -357,11 +407,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.behavior = .removalAllowed
         // 遗留复核优先复用已有浏览器数据，不因启动而重新打开浏览器。
         if readStatus(claudeProbeStatePath)["state"] == "verifying" {
-            lastExitIP = exitKey(readStatus(claudeStatusPath))
+            exitSchedule.lastCompletedExit = exitKey(readStatus(claudeStatusPath))
         }
-        refresh()
         notify("cc已启动", "图标在屏幕右上角菜单栏 🌐，点击查看出口IP与时区")
         runScript(["--check"], isScan: true) // 启动即检测一次
+        refresh()
         // 每 30 秒读快照刷新显示
         uiTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refresh()
@@ -390,10 +440,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func runScript(_ args: [String], _ path: String = scriptPath, isScan: Bool = false,
-                   then: ((Int32) -> Void)? = nil) {
+                   checkID: String? = nil, then: ((Int32) -> Void)? = nil) {
         // 定时器、启动检测和“立即检测”可能同时触发。出口检测只保留一个进程；
         // shell 侧还有跨进程锁，防止 launchd 或其它入口与 App 竞争写状态。
-        if isScan, scanProcess != nil || phase == "评分复核" { return }
+        if isScan, scanProcess != nil || phase == "评分复核" || phase == "准备修复" || phase == "修复中" { return }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -401,6 +451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var env = ProcessInfo.processInfo.environment
         env["CC_DATA_DIR"] = baseDir   // 与脚本共用同一数据目录
         env["CC_GUI"] = "1"  // 对话框由 App 统一展示，避免 shell 重复弹窗
+        env["CC_CHECK_ID"] = checkID
         p.environment = env
         if isScan { scanProcess = p }
         p.terminationHandler = { [weak self] process in
@@ -412,6 +463,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         do {
             try p.run()
+            // 浏览器采集另有 90 秒和 15 秒上限。只读脚本卡住时由终止回调收尾。
+            // 不打断正在等待系统授权或写入配置的修复进程。
+            if !args.contains("--fix") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak p] in
+                    guard let p, p.isRunning else { return }
+                    p.terminate()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak p] in
+                        if let p, p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                    }
+                }
+            }
         } catch {
             if isScan { scanProcess = nil }
             refresh()
@@ -469,14 +531,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             quality = ["samples": 0, "ipChanges": 0]
         }
+        let network = readStatus(statusPath), score = readStatus(claudeStatusPath)
+        let review = readStatus(claudeProbeStatePath)
         return [
+            "tier": SafetyTier.evaluate(network, score, review).rawValue,
             "ready": true,
             "generatedAt": ISO8601DateFormatter().string(from: Date()),
             "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
-            "network": readStatus(statusPath),
-            "claude": readStatus(claudeStatusPath),
+            "network": network,
+            "claude": score,
             "browser": readStatus(browserPath),
-            "probe": readStatus(claudeProbeStatePath),
+            "probe": review,
             "quality": quality,
         ]
     }
@@ -541,22 +606,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let cps = readStatus(claudeProbeStatePath)
         scoreReview.observe(cps, now: Date().timeIntervalSince1970)
         let claudeScore = Int(cs["score"] ?? "") ?? -1
-        let scoreVerifying = cps["state"] == "verifying"
-        let safe = claudeScore >= 90 && consistent == "1" && network == "ok" && timezoneSynced != "0" && regionConfirmed
-        // 网络结果还在复核时不改变安全档位，也不发送“不可用/恢复”通知。
-        if network == "ok" && regionConfirmed && !scoreVerifying {
-            alertIfUnsafe(claudeScore, consistent: consistent, verdict: cs["verdict"] ?? "")
-        }
+        let tier = SafetyTier.evaluate(s, cs, cps)
+        alertIfUnsafe(tier, score: claudeScore, verdict: cs["verdict"] ?? "")
 
         if let btn = item.button {
             // 综合判定: 安全=绿勾 / 有隐患=黄感叹号 / 不建议使用=红叉 / 无数据=灰问号
             let symName: String
             let color: NSColor
-            if claudeScore < 0 && s.isEmpty { symName = "questionmark.circle"; color = .systemGray }
-            else if network != "ok" { symName = "exclamationmark.triangle.fill"; color = .systemOrange }
-            else if safe { symName = "checkmark.circle.fill"; color = .systemGreen }
-            else if claudeScore >= 70 && consistent == "1" { symName = "exclamationmark.triangle.fill"; color = .systemOrange }
-            else { symName = "xmark.circle.fill"; color = .systemRed }
+            switch tier {
+            case .pending: symName = "questionmark.circle"; color = .systemGray
+            case .safe: symName = "checkmark.circle.fill"; color = .systemGreen
+            case .warn: symName = "exclamationmark.triangle.fill"; color = .systemOrange
+            case .unsafe: symName = "xmark.circle.fill"; color = .systemRed
+            }
             // 颜色只作用在勾/叉图标上(paletteColors)，不用 contentTintColor 以免染到文字
             let conf = NSImage.SymbolConfiguration(paletteColors: [color])
             let img = NSImage(systemSymbolName: symName, accessibilityDescription: "出口IP状态")?
@@ -661,7 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         menu.addItem(.separator())
-        menu.addItem(claudeMenuItem())
+        menu.addItem(claudeMenuItem(cs, cps, tier))
         // 体检和修复都放主菜单一级，不藏进子菜单(子菜单只放明细)
         let c = cs
         if phase != nil {
@@ -830,43 +892,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // 状态跌到"不建议使用"时主动弹通知 —— 用户不会一直盯着菜单栏图标。
     // 只在档位变化时弹，同一档不重复打扰。
-    var lastSafetyTier = ""
-    func alertIfUnsafe(_ score: Int, consistent: String, verdict: String) {
-        guard score >= 0 else { return }
-        let tier: String
-        if score >= 90 && consistent == "1" { tier = "safe" }
-        else if score >= 70 && consistent == "1" { tier = "warn" }
-        else { tier = "unsafe" }
-
+    var lastSafetyTier: SafetyTier?
+    func alertIfUnsafe(_ tier: SafetyTier, score: Int, verdict: String) {
+        guard tier != .pending else { return }
         defer { lastSafetyTier = tier }
-        guard !lastSafetyTier.isEmpty, tier != lastSafetyTier else { return }
-
-        switch tier {
-        case "unsafe":
-            notify("⚠️ 不建议使用 Claude", verdict.isEmpty ? "环境 \(score) 分，存在安全风险，点菜单栏查看" : verdict)
-        case "warn":
-            // 用户的标准是二元的: 不是绿色就别用。橙档虽然比红档轻，措辞一样不留余地。
-            notify("⚠️ 不建议使用 Claude", "环境 \(score) 分存在隐患，点菜单栏看还差哪几项")
-        default:
-            notify("Claude 环境已恢复", "\(score) 分，可以正常使用")
+        guard let previous = lastSafetyTier, tier != previous else { return }
+        if tier == .safe {
+            notify("Claude 环境已恢复", "\(score) 分，关键检测项已通过")
+        } else {
+            notify("⚠️ 不建议使用 Claude", verdict.isEmpty ? "环境 \(score) 分，点菜单栏查看" : verdict)
         }
-    }
-
-    // ── Claude 环境体检 ──────────────────────────────────────────
-    // 出口 IP 变了才自动重测(环境画像只跟着出口走)，避免每分钟去敲 anthropic API
-    private func exitKey(_ s: [String: String]) -> String {
-        ["cn", "intl", "gfw"].map { s[$0] ?? "?" }.joined(separator: "|")
     }
 
     func autoCheckIfExitChanged(_ s: [String: String]) {
-        guard (s["network"] ?? "ok") == "ok" else { return }
-        let ip = s["gfw"] ?? ""
-        guard !ip.isEmpty, ip != "?" else { return }
-        let key = exitKey(s)
-        if key != lastExitIP {
-            lastExitIP = key
-            fullCheck()
-        }
+        let busy = phase != nil || scanProcess != nil || bridge != nil || probe != nil
+        if exitSchedule.shouldStart(s, busy: busy) { fullCheck() }
     }
 
     func resumeScoreReview() {
@@ -895,53 +935,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // 先采浏览器指纹，再只运行一次完整评分。检测期间保留上次有效分数，
-    // 不再把缺少浏览器信号的中间分数写进菜单并触发假告警。
+    // 先采浏览器指纹，再只运行一次完整评分。
     func fullCheck(_ args: [String] = ["--quiet"], activateBrowser: Bool = false) {
-        guard phase == nil, bridge == nil else { return } // 正在检测或报告页还在汇总时别叠加
-        guard browserProbeEnabled else {
-            phase = "系统检测"
-            refresh()
-            runScript(args, claudeScriptPath) { [weak self] _ in self?.phase = nil; self?.refresh() }
-            return
-        }
+        guard phase == nil, bridge == nil else { return }
+        let id = UUID()
+        guard browserProbeEnabled else { runScore(args, id: id); return }
         phase = "浏览器指纹"
         refresh()
         bridge = BrowserBridge(outPath: browserPath, activateBrowser: activateBrowser, collected: { [weak self] ok in
             guard let self else { return }
             if ok {
-                self.phase = "系统检测"
-                self.refresh()
-                self.runScript(args, claudeScriptPath) { [weak self] _ in
-                    guard let self else { return }
-                    self.phase = nil
-                    self.refresh()
-                    self.bridge?.publishReport(self.browserReportPayload())
-                }
+                self.runScore(args, id: id)
             } else {
                 self.bridge = nil
-                self.fallbackWebView(args)
+                self.probe = BrowserProbe(outPath: browserPath) { [weak self] in
+                    self?.probe = nil
+                    self?.runScore(args, id: id)
+                }
+                self.probe?.run()
             }
         }, cleanedUp: { [weak self] in
-            self?.bridge = nil
+            guard let self else { return }
+            if self.publishedReports.removeValue(forKey: id) == nil { self.bridge = nil }
         })
         bridge?.start()
     }
 
-    // 真实浏览器没回传时的兜底: 用内置 WKWebView 采一份(拿不到 Client Hints，但总比没有强)
-    func fallbackWebView(_ args: [String] = ["--quiet"]) {
-        guard probe == nil else { phase = nil; refresh(); return }
-        probe = BrowserProbe(outPath: browserPath) { [weak self] in
+    private func runScore(_ args: [String], id: UUID) {
+        phase = "系统检测"
+        refresh()
+        runScript(args, claudeScriptPath, checkID: id.uuidString) { [weak self] status in
             guard let self else { return }
-            self.probe = nil
-            self.phase = "系统检测"
-            self.refresh()
-            self.runScript(args, claudeScriptPath) { [weak self] _ in
-                self?.phase = nil
-                self?.refresh()
+            let reviewing = self.readStatus(claudeProbeStatePath)["state"] == "verifying"
+            let result = self.readStatus(reviewing ? baseDir + "/claude_status_candidate" : claudeStatusPath)
+            let completed = status == 0 && result["check_id"] == id.uuidString
+            self.exitSchedule.finish(completed ? result : nil)
+            if let report = self.bridge {
+                self.publishedReports[id] = report
+                self.bridge = nil
+                report.publishReport(completed ? self.browserReportPayload() : ["error": "本轮体检未完成，请重新体检。"])
             }
+            self.phase = nil
+            self.refresh()
         }
-        probe?.run()
     }
 
     // 隐藏开关，正常用户不需要知道体检内部分两步。真要关:
@@ -950,17 +986,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.object(forKey: "browserProbe") as? Bool ?? true
     }
 
-    func claudeMenuItem() -> NSMenuItem {
-        let c = readStatus(claudeStatusPath)
-        let probeState = readStatus(claudeProbeStatePath)
+    func claudeMenuItem(_ c: [String: String], _ probeState: [String: String], _ tier: SafetyTier) -> NSMenuItem {
         let score = Int(c["score"] ?? "") ?? -1
         let grade = c["grade"] ?? ""
         let riskLevel = c["risklevel"] ?? grade
-        let exitConsistent = c["consistent"] == "1"
-        let isSafe = c["safeuse"] == "1" && exitConsistent
-        let isWarning = riskLevel == "低风险" || riskLevel == "中风险"
+        let displayRisk = tier == .pending ? "待确认" : (tier == .unsafe && riskLevel == "安全" ? "高风险" : riskLevel)
+        let isSafe = tier == .safe
+        let isWarning = tier == .warn || tier == .pending
         let dot: String
-        switch riskLevel {
+        switch displayRisk {
         case "安全": dot = "🟢"
         case "低风险": dot = "🟡"
         case "中风险": dot = "🟠"
@@ -972,7 +1006,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let verifying = probeState["state"] == "verifying"
         let reviewLabel = scoreReview.label(now: Date().timeIntervalSince1970)
         let title = score < 0 ? "Claude 环境体检"
-            : "Claude 环境 \(dot) \(score) 分 · \(reviewLabel ?? riskLevel)"
+            : "Claude 环境 \(dot) \(score) 分 · \(reviewLabel ?? displayRisk)"
         let unfit = score >= 0 && !isSafe
         let alertColor: NSColor = score < 0 ? .labelColor : riskColor
 
@@ -996,7 +1030,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 sub.addItem(.separator())
             }
-            sub.addItem(unfit ? colored(c["verdict"] ?? "", riskColor) : disabled(c["verdict"] ?? ""))
+            if tier == .pending {
+                sub.addItem(disabled("显示上次体检分数，当前结论待确认"))
+            } else {
+                sub.addItem(unfit ? colored(c["verdict"] ?? "", riskColor) : disabled(c["verdict"] ?? ""))
+            }
 
             // 提分清单放最前面，橙色可点，别埋在明细里跟着一起变灰
             let gains = (c["gains"] ?? "").split(separator: "|").map(String.init)
@@ -1150,22 +1188,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openBrowserSettings(c["brbrowser"] ?? "")
     }
 
-    func fixPlanLines(_ c: [String: String]) -> [String] {
-        let list = c["fixlist"] ?? ""
-        var lines: [String] = []
-        if list.contains("时区") {
-            lines.append("• 时区：\(c["systz"] ?? "?") → \(c["iptz"] ?? "?")")
-        }
-        if list.contains("系统区域") {
-            lines.append("• 系统区域：\(c["locale"] ?? "?") → \(c["fixlocale"] ?? c["country"] ?? "?")（不改显示语言）")
-        }
-        if list.contains("PAC") {
-            lines.append("• 关闭 PAC 自动分流：\(c["proxymode"] ?? "?")")
-        }
-        if list.contains("DNS") {
-            lines.append("• DNS 设置：检查解析后将当前网络服务设为 1.1.1.1（允许代理 fake-IP；代理可能仍接管解析）")
-        }
-        return lines
+    func repairStopped(_ status: Int32) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = status == 75 ? "修复计划已变化或无法确认" : "修复流程未完成"
+        alert.informativeText = status == 75 ? "未修改配置。请等出口稳定后重新查看修复计划。" : "请重新体检并核对当前设置。"
+        alert.runModal()
+        phase = nil
+        refresh()
     }
 
     func presentFixResult(exitStatus: Int32) {
@@ -1204,34 +1234,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // 修复前明确列出自动变更与手动项；确认后逐项执行，某一项失败不回滚其它成功项。
     @objc func runClaudeFix() {
         guard phase == nil else { return }
-        let c = readStatus(claudeStatusPath)
-        let automatic = fixPlanLines(c)
+        phase = "准备修复"
+        refresh()
+        let id = UUID().uuidString
+        runScript(["--prepare-fix=" + id, "--quiet"], claudeScriptPath) { [weak self] status in
+            let file = baseDir + "/repair-" + id
+            defer { try? FileManager.default.removeItem(atPath: file) }
+            guard let self else { return }
+            let preview = self.readStatus(file)
+            guard status == 0, let encoded = preview["plan64"], let data = Data(base64Encoded: encoded),
+                  let plan = String(data: data, encoding: .utf8) else { self.repairStopped(status); return }
+            self.confirmRepair(preview, plan: plan)
+        }
+    }
+
+    private func confirmRepair(_ c: [String: String], plan: String) {
+        let hasPlan = !plan.isEmpty
         let manual = manualFixRows(c)
         let alert = NSAlert()
-        alert.alertStyle = automatic.isEmpty ? .informational : .warning
-        alert.messageText = automatic.isEmpty ? "这些项目需要手动处理" : "确认一键修复"
+        alert.alertStyle = hasPlan ? .warning : .informational
+        alert.messageText = hasPlan ? "确认一键修复" : "查看处理建议"
         var sections: [String] = []
-        if !automatic.isEmpty { sections.append("将自动修改：\n" + automatic.joined(separator: "\n")) }
+        if hasPlan { sections.append(plan) }
         if !manual.isEmpty {
             sections.append("需要手动处理：\n" + manual.map { "• \($0[0])：\($0[2])" }.joined(separator: "\n"))
         }
         alert.informativeText = sections.isEmpty ? "当前没有需要修复的项目。" : sections.joined(separator: "\n\n")
-        alert.addButton(withTitle: automatic.isEmpty ? "知道了" : "开始修复")
-        if !automatic.isEmpty { alert.addButton(withTitle: "取消") }
+        alert.addButton(withTitle: hasPlan ? "开始修复" : "知道了")
+        if hasPlan { alert.addButton(withTitle: "取消") }
         else if hasBrowserLanguageWork(manual) { alert.addButton(withTitle: "打开浏览器语言设置") }
 
         let response = alert.runModal()
-        if automatic.isEmpty {
+        if !hasPlan {
             if response == .alertSecondButtonReturn { openBrowserSettings(c["brbrowser"] ?? "") }
+            phase = nil; refresh()
             return
         }
-        guard response == .alertFirstButtonReturn else { return }
+        guard response == .alertFirstButtonReturn else { phase = nil; refresh(); return }
         phase = "修复中"; refresh()
-        runScript(["--fix", "--yes"], claudeScriptPath) { [weak self] status in
+        runScript(["--fix", "--yes", "--approved-plan=" + plan], claudeScriptPath) { [weak self] status in
             guard let self else { return }
+            guard status == 0 else { self.repairStopped(status); return }
+            self.presentFixResult(exitStatus: status)
             self.phase = nil
             self.refresh()
-            self.presentFixResult(exitStatus: status)
         }
     }
 
@@ -1665,6 +1711,8 @@ final class BrowserBridge {
     private func cleanup() {
         guard !cleaned else { return }
         cleaned = true
+        // beforeunload 可能先于 /r 到达，关闭也必须完成一次采集回调。
+        deliverCollection(false)
         collectionTimeout?.invalidate(); cleanupTimer?.invalidate()
         listener?.cancel(); listener = nil
         cleanedUp()
@@ -1775,11 +1823,11 @@ final class BrowserBridge {
             const routes=routeEvidence(n);
             const routeLabel=routes.state==="1"?(n.ipv4_state==="single"||n.ipv6_state==="single"?"双栈 · 同协议无冲突":"三路一致"):routes.state==="0"?"同协议出口不一致":"检测未完成";
             const routeClass=routes.state==="1"?"good":routes.state==="0"?"bad":"warn";
-            const score=Number(c.score||0), safe=score>=90&&c.grade==="优秀"&&routes.state==="1";
-            const riskLevel=txt(c.risklevel||c.grade),riskClass=riskLevel==="安全"?"good":riskLevel==="低风险"?"caution":riskLevel==="中风险"||riskLevel==="待确认"?"warn":"bad";
+            const score=Number(c.score||0), safe=report.tier==="safe"&&routes.state==="1";
+            const riskLevel=report.tier==="pending"?"待确认":!safe&&c.risklevel==="安全"?"需复查":txt(c.risklevel||c.grade),riskClass=riskLevel==="安全"?"good":riskLevel==="低风险"?"caution":riskLevel==="中风险"||riskLevel==="待确认"?"warn":"bad";
             const summary=element("div","summary");
             [[score+" / 100","环境得分",riskClass],[riskLevel,"使用风险",riskClass],[txt(c.country),"出口国家",""],[routeLabel,"出口状态",routeClass]].forEach(x=>{const m=element("div","metric "+(x[2]||""));m.append(element("b","",x[0]),element("span","",x[1]));summary.append(m);});
-            content.append(summary,element("div","verdict "+(safe?"good":score>=70?"warn":"bad"),txt(c.verdict)));
+            content.append(summary,element("div","verdict "+(safe?"good":score>=70?"warn":"bad"),report.tier==="pending"||(!safe&&c.risklevel==="安全")?"当前体检待确认，分数仅供参考":txt(c.verdict)));
 
             const matrixSection=element("section"); matrixSection.append(element("h2","","信号一致性矩阵"),element("p","desc","比单项数量更重要的是出口、系统和浏览器彼此是否自洽。")); const matrixHost=element("div","matrix"); matrixSection.append(matrixHost); content.append(matrixSection);
             matrix(matrixHost,"三路出口",routeClass,routeLabel+(routes.complete?"":"（本轮检测未完整）"));
@@ -1834,7 +1882,7 @@ final class BrowserBridge {
 
           async function pollReport(){
             for(let i=0;i<200;i++){
-              try{const r=await fetch("/report?t="+TOKEN,{cache:"no-store"});if(r.status===200){renderReport(await r.json());return;}}catch(e){}
+              try{const r=await fetch("/report?t="+TOKEN,{cache:"no-store"});if(r.status===200){const result=await r.json();if(result.error){status.textContent=result.error;escapeClose();return;}renderReport(result);return;}}catch(e){}
               await new Promise(resolve=>setTimeout(resolve,750));
             }
             status.replaceChildren(element("span","pill bad","超时"),element("span","","系统检测没有在预期时间内完成，请从菜单栏重新体检。"));

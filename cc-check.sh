@@ -33,15 +33,23 @@ trap 'rm -rf "$TMP"' EXIT
 source "$SELF_DIR/cc-consent.sh"
 source "$SELF_DIR/cc-ip.sh"
 MODE="report"; DO_FIX=0; FIX_LOCALE=0; REPAIR_CONFIRMED=0; FORCE_REFRESH=0
+PREPARE_ID=""; APPROVED_PLAN=""; REPAIR_SERVICE=""; SCAN_ID=""
 for arg in "$@"; do
   case "$arg" in
     --fix|--fix-locale) DO_FIX=1; FIX_LOCALE=1 ;;
+    --prepare-fix=*) PREPARE_ID="${arg#*=}"; [[ "$PREPARE_ID" =~ ^[A-Fa-f0-9-]{36}$ ]] || exit 2 ;;
+    --approved-plan=*) APPROVED_PLAN="${arg#*=}"; [[ -n "$APPROVED_PLAN" ]] || exit 2 ;;
     --quiet) MODE="quiet" ;;
     --refresh-network) FORCE_REFRESH=1 ;;
     --yes) REPAIR_CONFIRMED=1 ;;
     *) echo "未知参数：$arg" >&2; exit 2 ;;
   esac
 done
+
+if [[ -n "$PREPARE_ID" || "$DO_FIX" == 1 ]]; then
+  FORCE_REFRESH=1
+  SCAN_ID=$(uuidgen) || exit 1
+fi
 
 CURL='curl -fsS --max-time 9 -A Mozilla/5.0'
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >>"$LOG" 2>/dev/null || true; }
@@ -226,13 +234,14 @@ confirmed_risk_present() {
 
 # ── 采集: 三路出口快照(复用 cc-network.sh 的结果) ─────────────
 read_status() {
-  REGION_STATE=unknown
+  REGION_STATE=unknown; TIMEZONE_ALLOWED=0; SNAPSHOT_ID=""
   NETWORK_STATE="unknown"; NETWORK_COMPLETE=0; NETWORK_LAST_SUCCESS=""
   CONSISTENT="unknown"; GFW_IP=""; INTL_IP=""; CN_IP=""; SYS_TZ=""; GFW_TZ=""; GOOGLE=""
   [[ -f "$STATUS" ]] || return 1
   while IFS='=' read -r k v; do
     case "$k" in
       region_state) REGION_STATE="$v" ;;
+      timezone_allowed) TIMEZONE_ALLOWED="$v" ;; scan_id) SNAPSHOT_ID="$v" ;;
       network) NETWORK_STATE="$v" ;; probe_complete) NETWORK_COMPLETE="$v" ;; last_success) NETWORK_LAST_SUCCESS="$v" ;;
       consistent) CONSISTENT="$v" ;; gfw) GFW_IP="$v" ;; intl) INTL_IP="$v" ;;
       cn) CN_IP="$v" ;; tz) SYS_TZ="$v" ;; gfwtz) GFW_TZ="$v" ;; google) GOOGLE="$v" ;;
@@ -251,7 +260,7 @@ refresh_base() {
   local refresh_rc=0
   if [[ -f "$TZ_SCRIPT" ]]; then
     if [[ "$FORCE_REFRESH" == "1" ]]; then
-      CC_DATA_DIR="$DATA_DIR" bash "$TZ_SCRIPT" --check --wait-lock >/dev/null 2>&1 || refresh_rc=$?
+      CC_SCAN_ID="$SCAN_ID" CC_DATA_DIR="$DATA_DIR" bash "$TZ_SCRIPT" --check --wait-lock >/dev/null 2>&1 || refresh_rc=$?
     elif [[ $age -gt 300 ]]; then
       CC_DATA_DIR="$DATA_DIR" bash "$TZ_SCRIPT" --check >/dev/null 2>&1 || true
     fi
@@ -371,6 +380,8 @@ parse_net() {
   else
     ASN_MATCH=-1
   fi
+  # 归属显示可以回退，独立来源计数必须保留 ip-api 的原始响应。
+  IP_API_COUNTRY="$COUNTRY"
   if [[ -z "$COUNTRY" ]]; then
     if [[ -n "$COUNTRY2" ]]; then COUNTRY="$COUNTRY2"; COUNTRY_NAME="$COUNTRY2"; ISP="$ISP2"
     elif [[ -n "$COUNTRY3" ]]; then COUNTRY="$COUNTRY3"; COUNTRY_NAME="$COUNTRY3"; ISP="$ISP3"
@@ -617,7 +628,7 @@ compute_score() {
 
   # 多源情报一致性：只比较针对同一个 PROBE_IP 返回的 ISO 国家码。
   local intel_codes="" intel_count=0 intel_unique=0 raw_cc norm_cc intel_display=""
-  for raw_cc in "${COUNTRY:-}" "${COUNTRY2:-}" "${COUNTRY3:-}" "${COUNTRY4:-}"; do
+  for raw_cc in "${IP_API_COUNTRY-$COUNTRY}" "${COUNTRY2:-}" "${COUNTRY3:-}" "${COUNTRY4:-}"; do
     norm_cc=$(printf '%s' "$raw_cc" | tr '[:lower:]' '[:upper:]')
     [[ "$norm_cc" =~ ^[A-Z]{2}$ ]] || continue
     intel_codes+="${intel_codes:+$'\n'}${norm_cc}"
@@ -1143,8 +1154,7 @@ fix_dns_servers() {
   done
   ok="${ok# }"
   if [[ -z "$ok" ]]; then
-    echo "  ⚠️  1.1.1.1 未通过解析检查，改用加密 DNS 方案"
-    fix_dns_doh
+    echo "  ⚠️  1.1.1.1 未通过解析检查，保留当前 DNS。"
     return 1
   fi
   # 备份原设置，方便撤销
@@ -1166,52 +1176,48 @@ fix_dns_servers() {
   return 1
 }
 
-# 备选方案: 加密 DNS(DoH) 描述文件。
-# 注意 macOS 把 DNS Settings 实现成 Network Extension，机器上跑着 VPN/TUN 类代理
-# (FlClash / Surge / Clash Verge 等)时安装会失败，报 "The VPN service could not be created"。
-# 所以它只作为公共 DNS 全被投毒时的兜底，不再当作首选。
-fix_dns_doh() {
-  local f="$DATA_DIR/Cloudflare-DoH.mobileconfig"
-  local u1 u2; u1=$(uuidgen); u2=$(uuidgen)
-  cat >"$f" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>PayloadContent</key><array><dict>
-    <key>PayloadType</key><string>com.apple.dnsSettings.managed</string>
-    <key>PayloadIdentifier</key><string>local.cc-daemon.doh</string>
-    <key>PayloadUUID</key><string>$u1</string>
-    <key>PayloadVersion</key><integer>1</integer>
-    <key>PayloadDisplayName</key><string>加密 DNS (Cloudflare DoH)</string>
-    <key>DNSSettings</key><dict>
-      <key>DNSProtocol</key><string>HTTPS</string>
-      <key>ServerURL</key><string>https://cloudflare-dns.com/dns-query</string>
-    </dict>
-  </dict></array>
-  <key>PayloadDisplayName</key><string>cc 加密 DNS</string>
-  <key>PayloadIdentifier</key><string>local.cc-daemon.doh.profile</string>
-  <key>PayloadType</key><string>Configuration</string>
-  <key>PayloadUUID</key><string>$u2</string>
-  <key>PayloadVersion</key><integer>1</integer>
-  <key>PayloadRemovalDisallowed</key><false/>
-</dict></plist>
-PLIST
-  echo "  📄 已生成 DoH 描述文件: $f"
-  echo "     需到 系统设置 → 通用 → 设备管理 双击安装(macOS 不允许程序自动安装)"
-  echo "     若报 'VPN service could not be created'，是代理 App 的网络扩展占用，先退出代理再装"
-  open "$f" 2>/dev/null
+# 预览和执行使用同一份可读文本。只做整份比对，不从文本解析或执行命令。
+repair_plan() {
+  local svc="$1" dns
+  [[ -n "$(fixable_list)" ]] || return 0
+  [[ "$NETWORK_STATE" == ok && "$NETWORK_COMPLETE" == 1 && -n "$SCAN_ID" && "$SNAPSHOT_ID" == "$SCAN_ID" ]] || return 1
+  printf '本轮出口：%s / %s / %s\n' "$CN_IP" "$INTL_IP" "$GFW_IP"
+  if [[ -n "$FIXABLE_TZ" ]]; then
+    [[ "$TIMEZONE_ALLOWED" == 1 && "$FIXABLE_TZ" =~ ^[A-Za-z0-9_+/-]+$ && -f "/usr/share/zoneinfo/$FIXABLE_TZ" ]] || return 1
+    printf '• 时区：%s → %s\n' "$SYS_TZ" "$FIXABLE_TZ"
+  fi
+  if [[ "$PAC_ON" == 1 ]]; then
+    [[ -n "$svc" ]] || return 1
+    /usr/sbin/networksetup -getautoproxyurl "$svc" 2>/dev/null | grep -Eq '^Enabled: (Yes|1)$' || return 1
+    printf '• PAC（%s）：开启 → 关闭\n' "$svc"
+  fi
+  if [[ "$DNS_SCOPE" == 国内公共DNS* || "$DNS_VERDICT" == 被污染* ]]; then
+    [[ -n "$svc" ]] || return 1
+    dns=$(/usr/sbin/networksetup -getdnsservers "$svc" 2>/dev/null) || return 1
+    [[ -n "$dns" ]] || return 1
+    printf '• DNS（%s）：%s → 1.1.1.1（代理可能仍接管解析）\n' "$svc" "${dns//$'\n'/, }"
+  fi
+  if [[ -n "$FIXABLE_LOCALE" ]]; then
+    printf '• 系统区域：%s → %s（不改显示语言）\n' "$SYS_LOCALE" "$FIXABLE_LOCALE_TARGET"
+  fi
 }
 
 apply_fixes() {
   [[ "$DO_FIX" == "1" && "$REPAIR_CONFIRMED" == "1" ]] || return 1
-  local done_any=0 svc
+  local done_any=0 svc="$REPAIR_SERVICE" current
+  current=$(repair_plan "$svc") || return 75
+  [[ -n "$current" && "$current" == "$APPROVED_PLAN" ]] || return 75
+  [[ "$(status_value "$STATUS" scan_id)" == "$SCAN_ID" ]] || return 75
+  if [[ "$PAC_ON" == 1 || "$DNS_SCOPE" == 国内公共DNS* || "$DNS_VERDICT" == 被污染* ]]; then
+    [[ "$svc" == "$(active_service)" ]] || return 75
+  fi
   AUTO_FIXED_ITEMS=""; FIX_RESULTS=""; FIX_ERRORS=""
-  svc=$(active_service)
 
   # 1. 时区（已获本次修复确认，再请求管理员授权）
-  if [[ -n "${FIXABLE_TZ:-}" && -f "$TZ_SCRIPT" ]]; then
+  if [[ -n "${FIXABLE_TZ:-}" ]]; then
     echo "→ 修复时区: $SYS_TZ -> $FIXABLE_TZ"
-    CC_DATA_DIR="$DATA_DIR" bash "$TZ_SCRIPT" --apply-timezone --yes >/dev/null 2>&1
+    # 只写入确认过的时区，不再启动一次可能改选目标的网络探测。
+    cc_admin /usr/sbin/systemsetup -settimezone "$FIXABLE_TZ" >/dev/null 2>&1
     SYS_TZ=$(readlink /etc/localtime 2>/dev/null | sed 's#.*/zoneinfo/##')
     TZ_OFFSET=$(date +%z); TZ_ABBR=$(date +%Z)
     if [[ "$SYS_TZ" == "$FIXABLE_TZ" ]]; then
@@ -1228,7 +1234,8 @@ apply_fixes() {
   # 2. 关掉 PAC 分流(分流会让账号画像在多地区跳变)
   if [[ "${PAC_ON:-0}" == "1" && -n "$svc" ]]; then
     echo "→ 关闭 PAC 自动分流 ($svc)"
-    if cc_admin /usr/sbin/networksetup -setautoproxystate "$svc" off >/dev/null 2>&1; then
+    if cc_admin /usr/sbin/networksetup -setautoproxystate "$svc" off >/dev/null 2>&1 &&
+       /usr/sbin/networksetup -getautoproxyurl "$svc" 2>/dev/null | grep -Eq '^Enabled: (No|0)$'; then
       echo "  ✅ 已关闭(撤销: networksetup -setautoproxystate \"$svc\" on)"
       log "fix: 关闭 PAC ($svc)"; PAC_ON=0; PROXY_MODE="${PROXY_MODE% + PAC 分流}"; done_any=1
       AUTO_FIXED_ITEMS+="|代理形态|"
@@ -1239,7 +1246,7 @@ apply_fixes() {
     fi
   fi
 
-  # 3. DNS 泄漏 -> 换成验证过的境外 DNS(投毒时才退回 DoH)
+  # 3. 仅设置已确认的 DNS，验证失败时停止这一项。
   if [[ "$DNS_SCOPE" == 国内公共DNS* || "$DNS_VERDICT" == 被污染* ]]; then
     echo "→ 修复 DNS 泄漏 (当前 $DNS_SCOPE)"
     if [[ -n "$svc" ]] && fix_dns_servers "$svc"; then
@@ -1328,6 +1335,7 @@ write_cstatus() {
   iptype=$( [[ "$PROXY" == 1 ]] && echo 代理/VPN || { [[ "$HOSTING" == 1 ]] && echo 机房IDC || { [[ "$HOSTING" == -1 ]] && echo 未知 || echo 住宅; }; } )
   {
     echo "time=$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "check_id=${CC_CHECK_ID:-}"
     echo "score=$SCORE"; echo "grade=$GRADE"; echo "risklevel=${RISK_LEVEL:-未知}"
     echo "safeuse=${SAFE_USE:-0}"; echo "verdict=$VERDICT"
     echo "ip=${PROBE_IP}"; echo "country=${COUNTRY:-?}"; echo "countryname=${COUNTRY_NAME:-?}"
@@ -1377,24 +1385,24 @@ publish_cstatus() {
   failures=$(status_value "$CPROBE_STATE" failure_count || true)
   [[ "$failures" =~ ^[0-9]+$ ]] || failures=0
 
-  if [[ -n "$reasons" && "$previous_score" =~ ^[0-9]+$ && $SCORE -lt $previous_score ]] \
+  if [[ "$DO_FIX" != 1 && -n "$reasons" && "$previous_score" =~ ^[0-9]+$ && $SCORE -lt $previous_score ]] \
       && ! confirmed_risk_present; then
     failures=$(( failures + 1 ))
     if [[ $failures -lt $SCORE_CONFIRM_REQUIRED ]]; then
-      write_cstatus "$CCANDIDATE"
-      write_score_probe_state "verifying" "$failures" "$SCORE" "$reasons"
+      write_cstatus "$CCANDIDATE" || return 2
+      write_score_probe_state "verifying" "$failures" "$SCORE" "$reasons" || return 2
       log "cc-check: 候选 ${SCORE}/100（${reasons}），保留上次 ${previous_score}/100，复核 ${failures}/${SCORE_CONFIRM_REQUIRED}"
       return 1
     fi
 
-    write_cstatus "$CSTATUS"
-    write_score_probe_state "unstable" "$failures" "$SCORE" "$reasons"
+    write_cstatus "$CSTATUS" || return 2
+    write_score_probe_state "unstable" "$failures" "$SCORE" "$reasons" || return 2
     rm -f "$CCANDIDATE"
     return 0
   fi
 
-  write_cstatus "$CSTATUS"
-  write_score_probe_state "ok" 0 "$SCORE" ""
+  write_cstatus "$CSTATUS" || return 2
+  write_score_probe_state "ok" 0 "$SCORE" "" || return 2
   rm -f "$CCANDIDATE"
   return 0
 }
@@ -1457,11 +1465,33 @@ main() {
   parse_browser
   parse_claude
   compute_score
+  if [[ -n "$PREPARE_ID" || "$DO_FIX" == 1 ]]; then
+    local plan
+    REPAIR_SERVICE=$(active_service) || REPAIR_SERVICE=""
+    plan=$(repair_plan "$REPAIR_SERVICE") || { echo "检测未完成或无法确认修改目标，请重新体检。" >&2; return 75; }
+    if [[ -n "$PREPARE_ID" ]]; then
+      build_gains
+      local preview="$DATA_DIR/repair-$PREPARE_ID"
+      write_cstatus "$preview" || return 1
+      printf 'plan64=%s\n' "$(printf '%s' "$plan" | /usr/bin/base64)" >>"$preview"
+      return $?
+    fi
+    if [[ -z "$APPROVED_PLAN" ]]; then
+      [[ "${CC_GUI:-0}" != 1 ]] || return 75
+      [[ -n "$plan" ]] || { echo "没有可自动修复的项"; return 0; }
+      printf '%s\n' "$plan"
+      if [[ "$REPAIR_CONFIRMED" != 1 ]]; then
+        cc_confirm "确认执行以上修改？" || return 1
+        # 交互等待期间网络可能变化，重新检测并核对原计划。
+        bash "$SELF_DIR/cc-check.sh" --fix --yes "--approved-plan=$plan"
+        return $?
+      fi
+      APPROVED_PLAN="$plan"
+    fi
+  fi
   if [[ $DO_FIX -eq 1 ]]; then
-    echo "本次可修复：$(fixable_list)。可能修改时区、DNS、PAC 和区域格式；具体按检测结果执行。"
-    cc_confirm "确认执行本次配置修复？" || return 1
     local before=$SCORE
-    apply_fixes
+    apply_fixes || { echo "修复计划已变化或未确认，未修改配置。" >&2; return 75; }
     parse_dns              # DNS 改动后重新采集
     parse_system           # 代理形态可能也变了
     compute_score          # 修完重新打分
@@ -1470,14 +1500,17 @@ main() {
     elif [[ $SCORE -gt $before ]]; then
       notify "Claude 环境已修复" "${before} → ${SCORE} 分"
     else
-      # 分数没变不代表没干活(DoH 要用户自己点安装)，也得给个回音，
-      # 否则从菜单点"一键修复"看着像什么都没发生。
+      # 分数未变化时也反馈本次结果。
       notify "体检完成" "${SCORE} 分$( [[ -n "$(fixable_list)" ]] && echo "，剩余待处理: $(fixable_list)" )"
     fi
   fi
   build_gains
   local published=1
-  publish_cstatus || published=0
+  publish_cstatus || {
+    # 1 代表候选分数正在复核；写入失败必须让菜单栏知道本轮未完成。
+    [[ $? == 1 ]] || return 2
+    published=0
+  }
   [[ "$MODE" != "quiet" ]] && print_report
   if [[ $published -eq 1 ]]; then
     log "cc-check: ${SCORE}/100 ${GRADE} country=${COUNTRY:-?} api=${API_CODE} dns=${DNS_VERDICT}"
