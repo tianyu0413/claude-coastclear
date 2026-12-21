@@ -27,16 +27,20 @@ struct Dump {
         let stamp = Int(Date().timeIntervalSince1970)
         let four = "|0.1|stable|1.2.3.4|0|0.1|1|0.2|1|0.3|1|0.4|1"
         let details = String(repeating: "|0.01|0.02|0.03|200", count: 4)
-        let rows = ["\(stamp-3)" + four, "\(stamp-2)" + four + details,
-                    "\(stamp-1)" + four + details + "|0.5|1|0.05|0.1|0.2|200",
-                    "\(stamp)" + four + details + "|12|0|0|0|0|000"]
+        let rows = ["\(stamp-4)" + four, "\(stamp-3)" + four + details,
+                    "\(stamp-2)" + four + details + "|1.5|1|0.05|0.1|0.2|200",
+                    "\(stamp-1)" + four + details + "|0.5|1|0.05|0.1|0.2|200|grok",
+                    "\(stamp)" + four + details + "|12|0|0|0|0|000|grok"]
         let history = AppDelegate.parseNetworkHistory(rows.joined(separator: "\n"))
-        precondition(history.count == 4 && history[0].gemini == nil && history[1].gemini == nil)
-        precondition(history[2].gemini?.httpCode == 200 && history[2].gemini?.ttfbSeconds == 0.2)
-        let stats = RouteStatistics(.gemini, history: history)
+        precondition(history.count == 5 && history.prefix(3).allSatisfy { $0.ai == nil })
+        precondition(history[3].ai?.httpCode == 200 && history[3].ai?.ttfbSeconds == 0.2)
+        let stats = RouteStatistics(.ai, history: history)
         precondition(stats.samples.count == 2 && stats.rate == 50 && stats.failures == 1 && stats.average == 0.5)
-        precondition(RouteStatistics(.gfw, history: history).successes.count == 4)
-        precondition(NetworkRoute.allCases.map(\.title) == ["国内", "国外", "Cloudflare", "Google", "Gemini"])
+        precondition(RouteStatistics(.gfw, history: history).successes.count == 5)
+        precondition(aiExitLabel(["ai":"可达","ai_ip":"192.0.2.3","ai_country":"US"]) == "192.0.2.3（US）")
+        precondition(aiExitLabel(["ai":"不可达","ai_ip":"192.0.2.3","ai_country":"US"]) == "未获取")
+        precondition(aiExitLabel([:]) == "未获取")
+        precondition(NetworkRoute.allCases.map(\.title) == ["国内", "国外", "Cloudflare", "Google", "AI 专线"])
         var state = ["probe_epoch": "1000", "region_state": "ok", "gfw": "1.2.3.4", "timezone_ip": "1.2.3.4", "gfwtz": "America/Chicago"]
         precondition(currentRegionTitle(state, now: 1010) == "Chicago")
         state["region_state"] = "unknown"
@@ -360,7 +364,7 @@ check "提供保持打开按钮" "$(grep -c '保持打开' "$TMP_DIR/report.html
 check "不再保留旧的 10 秒倒计时" "$(grep -c '10 秒后自动关闭\|本页将在 10 秒' "$TMP_DIR/report.html" || true)" 0
 check "时区匹配行使用原生选中态颜色" "$([[ $(grep -c 'plain("系统时区:' "$ROOT/menubar/StatusApp.swift" || true) -ge 2 ]] && echo yes)" yes
 check "时区匹配行不再硬编码绿色" "$(grep -c 'colored("系统时区:.*systemGreen' "$ROOT/menubar/StatusApp.swift" || true)" 0
-check "报告列出 Cloudflare、Google 204 和 Gemini" "$(grep -Fc '["gfw","Cloudflare"],["google","Google 204"],["gemini","Gemini"]].forEach' "$TMP_DIR/report.html" || true)" 1
+check "报告列出 Cloudflare、Google 204 和 AI 专线" "$(grep -Fc '["gfw","Cloudflare"],["google","Google 204"],["ai","AI 专线"]].forEach' "$TMP_DIR/report.html" || true)" 1
 check "线路质量标题不再带 HTTPS/TCP 前缀" "$(grep -c 'HTTPS/TCP 线路质量' "$ROOT/menubar/StatusApp.swift" || true)" 0
 check "波动图支持鼠标移动取样" "$(grep -c 'override func mouseMoved' "$ROOT/menubar/StatusApp.swift" || true)" 1
 check "波动图提示悬停查看延迟" "$(grep -c '鼠标移到曲线上查看每次延迟' "$ROOT/menubar/StatusApp.swift" || true)" 1

@@ -55,7 +55,7 @@ notification_count() { [[ -f "$NOTIFY_LOG" ]] && wc -l <"$NOTIFY_LOG" | tr -d ' 
   ip_intl() { echo 192.0.2.2; }
   ip_gfw() { echo "$EXIT_IP"; }
   google_reachable() { echo '0|0|0|1|204'; }
-  gemini_reachable() { echo '0|0|0|1|200'; }
+  grok_trace() { echo '0|0|0|1|200||192.0.2.3|US'; }
   ip_country() { echo US; }
   current_timezone() { echo America/Los_Angeles; }
   notify() { :; }
@@ -83,10 +83,10 @@ google_reachable() {
   fi
   printf '%s\n' '0.000|0.000|0.000|0.900|000'; return 1
 }
-# 用真实的 Gemini 解析逻辑验证内容、响应状态和超时；其余请求均由上述桩接管。
-MOCK_ROBOTS=$'User-agent: *\r\nDisallow: /chat/\r\n'
-MOCK_GEMINI_CODE=200
-MOCK_GEMINI_RC=0
+# 用真实的 Grok trace 解析逻辑验证内容、响应状态和超时。
+MOCK_TRACE=$'h=grok.com\r\nip=192.0.2.33\r\ncolo=NRT\r\nloc=US\r\n'
+MOCK_AI_CODE=200
+MOCK_AI_RC=0
 curl() {
   local output="" url=""
   while [[ $# -gt 0 ]]; do
@@ -97,10 +97,11 @@ curl() {
     esac
     shift
   done
-  [[ "$url" == "https://gemini.google.com/robots.txt" && -n "$output" ]] || return 2
-  printf '%s' "$MOCK_ROBOTS" >"$output"
-  printf '0.045|0.085|0.125|0.190|%s' "$MOCK_GEMINI_CODE"
-  return "$MOCK_GEMINI_RC"
+  echo "$url" >>"$TEST_DIR/web-requests"
+  [[ "$url" == "https://grok.com/cdn-cgi/trace" && -n "$output" ]] || return 2
+  printf '%s' "$MOCK_TRACE" >"$output"
+  printf '0.045|0.085|0.125|0.190|%s' "$MOCK_AI_CODE"
+  return "$MOCK_AI_RC"
 }
 
 ip_timezone() { [[ -n "$MOCK_TZ" ]] && printf '%s\n' "$MOCK_TZ"; }
@@ -139,12 +140,14 @@ check "网络稳定" "$(value "$STATUS" network)" "ok"
 check "记录出口 IP" "$(value "$STATUS" gfw)" "$OLD_IP"
 check "建立通知基线" "$(cat "$STATE")" "$OLD_IP|1"
 check "没有首次变化通知" "$(notification_count)" "0"
-check "写入 HTTPS/TCP 历史字段" "$(awk -F'|' 'NR==1 {print NF}' "$HISTORY")" "35"
+check "写入 HTTPS/TCP 历史字段及探针标记" "$(awk -F'|' 'NR==1 {print NF,$36}' "$HISTORY")" "36 grok"
 check "记录国内 TCP/TLS/TTFB/HTTP" "$(awk -F'|' 'NR==1 {print $14"|"$15"|"$16"|"$17}' "$HISTORY")" "0.010|0.050|0.090|200"
 check "记录 Google HTTPS 指标" "$(awk -F'|' 'NR==1 {print $26"|"$27"|"$28"|"$29}' "$HISTORY")" "0.040|0.080|0.120|204"
-check "记录 Gemini 总耗时、成功标记和详情" "$(awk -F'|' 'NR==1 {print $30"|"$31"|"$32"|"$33"|"$34"|"$35}' "$HISTORY")" "0.190|1|0.045|0.085|0.125|200"
-check "Gemini 可达" "$(value "$STATUS" gemini)" 可达
-check "总耗时包含 Gemini" "$(awk -F'|' 'NR==1 {print $2}' "$HISTORY")" "0.790000"
+check "记录 AI 专线总耗时、成功标记和详情" "$(awk -F'|' 'NR==1 {print $30"|"$31"|"$32"|"$33"|"$34"|"$35}' "$HISTORY")" "0.190|1|0.045|0.085|0.125|200"
+check "AI 专线只请求一次 trace" "$(cat "$TEST_DIR/web-requests")" "https://grok.com/cdn-cgi/trace"
+check "AI 专线从同一响应获取 IP 和 loc" "$(value "$STATUS" ai)/$(value "$STATUS" ai_ip)/$(value "$STATUS" ai_country)" "可达/192.0.2.33/US"
+check "AI 出口不同不影响三路一致性" "$(value "$STATUS" consistent)" 1
+check "总耗时包含 AI 专线" "$(awk -F'|' 'NR==1 {print $2}' "$HISTORY")" "0.790000"
 check "裁掉 24 小时以前记录" "$(grep -c "^${OLD_EPOCH}|" "$HISTORY" || true)" "0"
 
 printf '%s\n' '② 单次接口失败标记复核，稳定基线保留在历史中'
@@ -380,23 +383,31 @@ check "双栈缺一路不可确认" "$(value "$STATUS" consistent)" unknown
   [[ "$result" == *"请求超时" ]] || exit 1
 ) && echo "  ✓ 双栈解析、无效地址和超时分类" || FAIL=1
 
-printf '%s\n' '⑲ Gemini 异常只影响自己的线路，不影响出口、地区和 Google'
+printf '%s\n' '⑲ AI 专线异常只影响自己的线路，不影响出口、地区和 Google'
 set_sample "$NEW_IP" "$NEW_IP" "$NEW_IP"
-MOCK_ROBOTS="<html>Sign in</html>"
+MOCK_TRACE="<html>Sign in</html>"
 run_sample || true; run_sample || true
-check "200 登录页不能算成功" "$(value "$STATUS" gemini_error)" "响应不是有效的 robots.txt"
-check "失败只计入 Gemini" "$(awk -F'|' 'END {print $7 $9 $11 $13 $31}' "$HISTORY")" "11110"
+check "200 登录页不能算成功" "$(value "$STATUS" ai_error)" "Grok trace 响应无效"
+check "失败时清除上一轮 AI 出口和国家" "$(value "$STATUS" ai_ip)/$(value "$STATUS" ai_country)" "?/?"
+check "失败只计入 AI 专线" "$(awk -F'|' 'END {print $7 $9 $11 $13 $31}' "$HISTORY")" "11110"
 check "出口仍然完整" "$(value "$STATUS" network)/$(value "$STATUS" region_state)/$(value "$STATUS" probe_complete)" "ok/ok/1"
-MOCK_ROBOTS='User-agent: *'; MOCK_GEMINI_CODE=302
+for MOCK_TRACE in $'h=grok.com\nip=999.0.0.1\nloc=US' $'h=grok.com\nip=192.0.2.1\ncolo=IAD' \
+                  $'h=grok.com\nip=192.0.2.1\nloc=USA' $'h=grok.com\nip=192.0.2.1\nloc=US\nloc=JP'; do
+  run_web_route AI grok_trace
+  check "拒绝地址或国家无效的 trace" "$AI_OK/$AI_IP/$AI_COUNTRY" "0/?/?"
+done
+MOCK_TRACE=$'h=grok.com\nip=2001:0DB8::1\nloc=JP\n'; MOCK_AI_CODE=302
 run_sample || true
-check "不跟随 Gemini 跳转" "$(value "$STATUS" gemini_error)" "HTTP 302"
-MOCK_GEMINI_CODE=000; MOCK_GEMINI_RC=28
+check "不跟随 AI 专线跳转" "$(value "$STATUS" ai_error)" "HTTP 302"
+MOCK_AI_CODE=000; MOCK_AI_RC=28
 run_sample || true
-check "Gemini 超时" "$(value "$STATUS" gemini_error)" "请求超时"
-MOCK_GEMINI_CODE=200; MOCK_GEMINI_RC=0
+check "AI 专线超时" "$(value "$STATUS" ai_error)" "请求超时"
+check "超时不复用响应内容" "$(value "$STATUS" ai_ip)/$(value "$STATUS" ai_country)" "?/?"
+MOCK_AI_CODE=200; MOCK_AI_RC=0
 run_sample || true
-check "Gemini 恢复并清除错误" "$(value "$STATUS" gemini)/$(value "$STATUS" gemini_error)" "可达/"
-check "Gemini 响应文件已清理" "$(find "$TEST_DIR" -name '.gemini.*' | wc -l | tr -d ' ')" "0"
+check "AI 专线恢复并清除错误" "$(value "$STATUS" ai)/$(value "$STATUS" ai_error)" "可达/"
+check "AI 专线支持 IPv6" "$(value "$STATUS" ai_ip)/$(value "$STATUS" ai_country)" "2001:db8::1/JP"
+check "AI 专线响应文件已清理" "$(find "$TEST_DIR" -name '.ai.*' | wc -l | tr -d ' ')" "0"
 
 if [[ $FAIL -eq 0 ]]; then
   echo

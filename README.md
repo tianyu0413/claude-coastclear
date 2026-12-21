@@ -6,8 +6,8 @@ macOS 菜单栏工具：检测当前网络出口与系统、浏览器环境是�
 
 ## 功能
 
-- 三路出口 IP 一致性检测，附国内、国外、Cloudflare、Google、Gemini 五路质量趋势图。
-- 菜单栏按 IP 匹配已有检测结果，显示接口返回的城市原名。查不到城市时只显示 IP，不额外发起网络请求。
+- 三路出口 IP 一致性检测，附国内、国外、Cloudflare、Google、AI 专线五路质量趋势图。
+- 菜单栏为三路出口 IP 匹配已有检测结果，显示接口返回的城市原名。查不到城市时只显示 IP，不额外发起网络请求。
 - 出口国家、IP 类型与多源情报，DNS 解析，IPv6 与 WebRTC 泄漏检测。
 - 系统与浏览器的时区、区域、语言是否与出口一致。
 - 26 项加权评分与风险档位，可在浏览器中查看完整报告。
@@ -44,7 +44,8 @@ bash uninstall.sh                # 移除登录启动项，确认后删除应用
 
 ## 联网与隐私
 
-- 检测会访问公共 IP 查询与连通性服务：ipip.net、ipify、icanhazip、ifconfig.me、ipinfo、ipapi.co、ipwho.is、ip-api（明文 HTTP）、ip.sb、myip.com、Cloudflare、Google（含 `gemini.google.com/robots.txt`）和 Anthropic，浏览器检测还会连接 Cloudflare 与 Google 的 STUN 服务器。
+- 检测会访问公共 IP 查询与连通性服务：ipip.net、ipify、icanhazip、ifconfig.me、ipinfo、ipapi.co、ipwho.is、ip-api（明文 HTTP）、ip.sb、myip.com、Cloudflare、Google、Grok 和 Anthropic，浏览器检测还会连接 Cloudflare 与 Google 的 STUN 服务器。
+- AI 专线通过一次 `https://grok.com/cdn-cgi/trace` 请求获取延迟、出口 IP 和国家代码，无需另查城市。结果代表访问 Grok 的实际路径，其他 AI 服务的分流和可用性可能不同。
 - 默认每分钟轻量检测出口，出口 IP 变化告警独立保留。启动和出口变化触发的自动体检使用内置 WebKit，静默更新菜单栏。出口变化触发的自动体检冷却 20 分钟，重启后仍生效。临时故障导致评分待确认时，1 分钟后静默复测一次，不受该冷却限制，也不会重置冷却时间。
 - 手动点击「重新体检」可随时跳过冷却，在默认浏览器采集实际浏览器信息并查看报告。内置 WebKit 的结果可能与默认浏览器不同。
 - 检测结果只保存在 `~/Library/Application Support/cc`（可用 `CC_DATA_DIR` 修改）。浏览器报告经带随机令牌的 `127.0.0.1` 本机接口传递，不会上传。

@@ -64,6 +64,13 @@ final class ExitCityCache {
     }
 }
 
+// AI 专线只展示本轮 trace 的 IP 和国家，不与三路城市缓存混用。
+func aiExitLabel(_ status: [String: String]) -> String {
+    guard status["ai"] == "可达", let ip = status["ai_ip"], !ip.isEmpty, ip != "?",
+          let country = status["ai_country"], country.count == 2 else { return "未获取" }
+    return "\(ip)（\(country)）"
+}
+
 // IPv6 出口只展示 cc-check 写入的地址、归属和来源；旧版状态文件没有来源字段时提示重新体检。
 func ipv6Summary(_ c: [String: String]) -> String {
     switch c["ipv6status"] ?? "" {
@@ -127,7 +134,7 @@ struct ScoreReviewRetry {
 }
 
 enum NetworkRoute: CaseIterable {
-    case cn, intl, gfw, google, gemini
+    case cn, intl, gfw, google, ai
 
     var title: String {
         switch self {
@@ -135,11 +142,11 @@ enum NetworkRoute: CaseIterable {
         case .intl: return "国外"
         case .gfw: return "Cloudflare"
         case .google: return "Google"
-        case .gemini: return "Gemini"
+        case .ai: return "AI 专线"
         }
     }
 
-    private static let geminiColor = NSColor(name: nil) { appearance in
+    private static let aiColor = NSColor(name: nil) { appearance in
         if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
             return NSColor(srgbRed: 1, green: 230.0 / 255, blue: 0, alpha: 1) // #FFE600
         }
@@ -152,7 +159,7 @@ enum NetworkRoute: CaseIterable {
         case .intl: return .systemTeal
         case .gfw: return .systemPurple
         case .google: return .systemGreen
-        case .gemini: return Self.geminiColor
+        case .ai: return Self.aiColor
         }
     }
 }
@@ -180,7 +187,7 @@ struct NetworkHistoryPoint {
     let intl: HTTPSRouteSample
     let gfw: HTTPSRouteSample
     let google: HTTPSRouteSample
-    let gemini: HTTPSRouteSample?
+    let ai: HTTPSRouteSample?
 
     func sample(for route: NetworkRoute) -> HTTPSRouteSample? {
         switch route {
@@ -188,12 +195,12 @@ struct NetworkHistoryPoint {
         case .intl: return intl
         case .gfw: return gfw
         case .google: return google
-        case .gemini: return gemini
+        case .ai: return ai
         }
     }
 }
 
-// 升级前的记录没有 Gemini 样本，菜单和报告都只统计实际检测过的轮次。
+// 缺少对应探针的历史样本时，菜单和报告都跳过该轮。
 struct RouteStatistics {
     let samples: [HTTPSRouteSample]
     let successes: [HTTPSRouteSample]
@@ -605,7 +612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             quality = [
                 "samples": history.count,
                 "ipChanges": history.filter(\.ipChanged).count,
-                "cn": route(.cn), "intl": route(.intl), "gfw": route(.gfw), "google": route(.google), "gemini": route(.gemini),
+                "cn": route(.cn), "intl": route(.intl), "gfw": route(.gfw), "google": route(.google), "ai": route(.ai),
             ]
         } else {
             quality = ["samples": 0, "ipChanges": 0]
@@ -618,6 +625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "generatedAt": ISO8601DateFormatter().string(from: Date()),
             "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?",
             "network": network,
+            "aiExit": aiExitLabel(network),
             "claude": score,
             "browser": readStatus(browserPath),
             "probe": review,
@@ -658,11 +666,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                  ttfbSeconds: number(index + 2), httpCode: code(index + 3))
             }
 
-            let gemini: HTTPSRouteSample?
-            if f.count >= 35, let seconds = Double(f[29]), let ok = Int(f[30]), ok == 0 || ok == 1 {
-                gemini = sample(total: seconds, ok: ok, metricsAt: 31)
+            let ai: HTTPSRouteSample?
+            // 旧版第 30–35 列来自 Gemini，不计入 Grok 统计。
+            if f.count >= 36, f[35] == "grok", let seconds = Double(f[29]), let ok = Int(f[30]), ok == 0 || ok == 1 {
+                ai = sample(total: seconds, ok: ok, metricsAt: 31)
             } else {
-                gemini = nil
+                ai = nil
             }
             let confirmed = f[2] == "stable" || f[2] == "inconsistent"
             let isIPv6 = f[3].contains(":")
@@ -674,7 +683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        intl: sample(total: intlSeconds, ok: intlOK, metricsAt: 17),
                                        gfw: sample(total: gfwSeconds, ok: gfwOK, metricsAt: 21),
                                        google: sample(total: googleSeconds, ok: googleOK, metricsAt: 25),
-                                       gemini: gemini)
+                                       ai: ai)
         }.sorted { $0.timestamp < $1.timestamp }
     }
 
@@ -757,7 +766,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             networkLine = "探测状态: 三路已完成"
         }
         menu.addItem(disabled(networkLine))
-        for (key, label) in [("cn", "国内"), ("intl", "国外"), ("gfw", "Cloudflare"), ("google", "Google 204"), ("gemini", "Gemini")] {
+        for (key, label) in [("cn", "国内"), ("intl", "国外"), ("gfw", "Cloudflare"), ("google", "Google 204"), ("ai", "AI 专线")] {
             if let reason = s[key + "_error"], !reason.isEmpty {
                 menu.addItem(disabled("\(label) · \(reason)"))
             }
@@ -785,6 +794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(disabled("国内视角: \(exitCities.label(s["cn"]))"))
         menu.addItem(disabled("国外视角: \(exitCities.label(s["intl"]))"))
         menu.addItem(disabled("Cloudflare: \(exitCities.label(s["gfw"]))  (Google: \(s["google"] ?? "?"))"))
+        menu.addItem(disabled("AI 专线: \(aiExitLabel(s))"))
         menu.addItem(.separator())
         let timezoneTarget = s["gfwtz"] ?? "?"
         let authority = timezoneIP.isEmpty ? "待确认" : timezoneIP
@@ -1952,9 +1962,10 @@ final class BrowserBridge {
 
             const matrixSection=element("section"); matrixSection.append(element("h2","","信号一致性矩阵"),element("p","desc","比单项数量更重要的是出口、系统和浏览器彼此是否自洽。")); const matrixHost=element("div","matrix"); matrixSection.append(matrixHost); content.append(matrixSection);
             matrix(matrixHost,"三路出口",routeClass,routeLabel+(routes.complete?"":"（本轮检测未完整）"));
-            const routeRows=section("本轮出口探测","仅代表这些探针的实际路径，不能证明所有应用出口一致。");
+            const routeRows=section("本轮出口探测","AI 专线显示 Grok 看到的出口，单独统计。其他 AI 服务的实际路径取决于分流规则。");
             addRow(routeRows,"国内侧",txt(n.cn,"未获取"),true); addRow(routeRows,"国外侧",txt(n.intl,"未获取"),true); addRow(routeRows,"Cloudflare",txt(n.gfw,"未获取"),true);
-            for(const [key,label] of [["cn","国内"],["intl","国外"],["gfw","Cloudflare"],["google","Google 204"],["gemini","Gemini"]])if(n[key+"_error"])addRow(routeRows,label+"失败原因",n[key+"_error"]);
+            addRow(routeRows,"AI 专线",txt(report.aiExit,"未获取"),true);
+            for(const [key,label] of [["cn","国内"],["intl","国外"],["gfw","Cloudflare"],["google","Google 204"],["ai","AI 专线"]])if(n[key+"_error"])addRow(routeRows,label+"失败原因",n[key+"_error"]);
             for(const family of ["4","6"]){const summary=({match:"地址一致",single:"仅一路样本",conflict:"地址不一致"})[n["ipv"+family+"_state"]];if(summary)addRow(routeRows,"IPv"+family,summary);}
             addRow(routeRows,"上次完整确认（历史参考）",txt(n.last_success)+" · "+txt(n.last_confirmed_ip));
             matrix(matrixHost,"系统时区 ↔ 出口时区",c.systz&&c.iptz&&c.systz===c.iptz?"good":c.iptz&&c.iptz!=="?"?"bad":"neutral",txt(c.systz)+" ↔ "+txt(c.iptz));
@@ -1969,6 +1980,7 @@ final class BrowserBridge {
 
             let rows=section("出口与 IP","真实系统探测，不依赖单一浏览器接口。");
             addRow(rows,"权威出口 IP",n.timezone_ip||n.gfw||c.ip,true); addRow(rows,"国内视角",n.cn,true); addRow(rows,"国外视角",n.intl,true); addRow(rows,"Cloudflare",n.gfw,true);
+            addRow(rows,"AI 专线",txt(report.aiExit,"未获取"),true);
             addRow(rows,"国家 / 城市",txt(c.countryname)+" · "+txt(c.country)+" · "+txt(c.city)); addRow(rows,"ISP / ASN",txt(c.isp)+" · "+txt(c.asn)); addRow(rows,"IP 类型",c.iptype); addRow(rows,"经纬度",txt(c.latitude)+", "+txt(c.longitude));
             addRow(rows,"多源情报",txt(c.intelsources)+" · "+txt(c.intelcount,"0")+" 个来源"); addRow(rows,"IPv6",txt(c.ipv6)+" · "+txt(c.ipv6country)); addRow(rows,"IPv6 来源",ipv6Origin(c));
             addRow(rows,"Cloudflare Trace",txt(c.cfip)+" · "+txt(c.colo)+" / "+txt(c.cfloc)+" · WARP "+txt(c.cfwarp)); addRow(rows,"代理形态",c.proxymode);
@@ -1990,7 +2002,7 @@ final class BrowserBridge {
             addRow(rows,"WebGL Vendor",b.webgl_vendor); addRow(rows,"WebGL Renderer",b.webgl_renderer); addRow(rows,"Canvas Hash",b.canvas,true); addRow(rows,"中文字体",txt(b.fonts,"无")); addRow(rows,"厂商字体",txt(b.fonts_vendor,"无"));
 
             rows=section("线路质量","最近 24 小时成功率与本次 TCP、TLS、TTFB、总耗时。");
-            [["cn","国内"],["intl","国外"],["gfw","Cloudflare"],["google","Google 204"],["gemini","Gemini"]].forEach(([key,label])=>{const v=q[key];if(!v?.samples){addRow(rows,label,"暂无检测记录");return;}addRow(rows,label,txt(v.successRate,"0")+"% 成功 · 失败 "+txt(v.failures,"0")+"/"+v.samples+" · TCP "+duration(v.connect)+" · TLS "+duration(v.tls)+" · TTFB "+duration(v.ttfb)+" · 总耗时 "+duration(v.total)+" · 抖动 "+duration(v.jitter)+" · HTTP "+txt(v.http));});
+            [["cn","国内"],["intl","国外"],["gfw","Cloudflare"],["google","Google 204"],["ai","AI 专线"]].forEach(([key,label])=>{const v=q[key];if(!v?.samples){addRow(rows,label,"暂无检测记录");return;}addRow(rows,label,txt(v.successRate,"0")+"% 成功 · 失败 "+txt(v.failures,"0")+"/"+v.samples+" · TCP "+duration(v.connect)+" · TLS "+duration(v.tls)+" · TTFB "+duration(v.ttfb)+" · 总耗时 "+duration(v.total)+" · 抖动 "+duration(v.jitter)+" · HTTP "+txt(v.http));});
 
             const signals=parseSignals(c.signals); const signalSection=element("section"); signalSection.append(element("h2","","26 项加权评分明细"),element("p","desc","新增浏览器诊断只作为证据展示；安全档位仍由经过测试的 100 分模型决定。")); const table=element("table","signal-table"); const head=element("tr");["分组","检测项","证据","得分"].forEach(v=>head.append(element("th","",v))); const thead=element("thead");thead.append(head);const tbody=element("tbody");signals.forEach(s=>{const tr=element("tr");tr.append(element("td","",s.group),element("td","",s.label),element("td","",s.value),element("td",s.points===s.weight?"full":"miss",s.points+" / "+s.weight));tbody.append(tr);});table.append(thead,tbody);signalSection.append(table);content.append(signalSection);
 

@@ -97,8 +97,10 @@ write_status() {
     printf 'cn_city=%s\ngfw_city=%s\n' "${CN_CITY:-}" "${GFW_CITY:-}"
     echo "google=$google"
     echo "google_error=${GOOGLE_ERROR:-}"
-    echo "gemini=$gemini"
-    echo "gemini_error=$GEMINI_ERROR"
+    echo "ai=$ai"
+    echo "ai_ip=$AI_IP"
+    echo "ai_country=$AI_COUNTRY"
+    echo "ai_error=$AI_ERROR"
     echo "gfwtz=$gfwtz"
     echo "region_state=${REGION_STATE:-unknown}"
     echo "region_last_success=${REGION_LAST_SUCCESS:-}"
@@ -145,7 +147,7 @@ write_confirmed_state() {
   mv -f "$tmp" "$STATE" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
 }
 
-# 前 29 列保留旧版布局。第 30–35 列为 Gemini 总耗时、成功标记、TCP、TLS、TTFB 和 HTTP 状态码。
+# 前 29 列保留旧版布局。第 30–35 列为第五路耗时与状态，第 36 列标明探针，区分旧 Gemini 样本。
 # 写入时顺便裁掉 24 小时以前的数据，并限制最多 5000 行，手动频繁检测也不会无限增长。
 record_history() {
   local result="$1" ip="$2" changed="$3"
@@ -164,7 +166,7 @@ record_history() {
       "$INTL_CONNECT_SECONDS" "$INTL_TLS_SECONDS" "$INTL_TTFB_SECONDS" "$INTL_HTTP_CODE"
       "$GFW_CONNECT_SECONDS" "$GFW_TLS_SECONDS" "$GFW_TTFB_SECONDS" "$GFW_HTTP_CODE"
       "$GOOGLE_CONNECT_SECONDS" "$GOOGLE_TLS_SECONDS" "$GOOGLE_TTFB_SECONDS" "$GOOGLE_HTTP_CODE"
-      "$GEMINI_SECONDS" "$GEMINI_OK" "$GEMINI_CONNECT_SECONDS" "$GEMINI_TLS_SECONDS" "$GEMINI_TTFB_SECONDS" "$GEMINI_HTTP_CODE"
+      "$AI_SECONDS" "$AI_OK" "$AI_CONNECT_SECONDS" "$AI_TLS_SECONDS" "$AI_TTFB_SECONDS" "$AI_HTTP_CODE" "grok"
     )
     printf '%s\n' "${fields[*]}"
   } >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
@@ -383,19 +385,34 @@ google_reachable() {
   [[ "$code" == "204" || "$code" == "200" ]]
 }
 
-# 只接受目标站点直接返回的 robots.txt，避免把登录跳转和 HTTP 200 验证页当成成功。
-gemini_reachable() {
-  local body metrics rc=0
-  body=$(mktemp "$DATA_DIR/.gemini.XXXXXX") || return 1
-  metrics=$(curl -q -fsS --connect-timeout 10 --max-time 12 --max-filesize 65536 -o "$body" \
+# 同一次请求采集 HTTPS 耗时及 Grok 看到的出口。loc 是出口国家，colo 是边缘机房。
+grok_trace() {
+  local body metrics rc=0 trace ip country
+  body=$(mktemp "$DATA_DIR/.ai.XXXXXX") || return 1
+  # OpenAI 备选 https://chatgpt.com/cdn-cgi/trace（切换时同步校验 h=chatgpt.com）
+  metrics=$(curl -q -fsS --connect-timeout 10 --max-time 12 --max-filesize 4096 -o "$body" \
     -w '%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{http_code}' \
-    "https://gemini.google.com/robots.txt" 2>/dev/null) || rc=$?
+    "https://grok.com/cdn-cgi/trace" 2>/dev/null) || rc=$?
   if [[ $rc -eq 0 ]]; then
     if [[ "${metrics##*|}" != 200 ]]; then
       rc=1
-    elif ! LC_ALL=C grep -Eiq '^[[:space:]]*user-agent[[:space:]]*:[[:space:]]*[^#[:space:]]' "$body"; then
-      metrics="$metrics|响应不是有效的 robots.txt"
-      rc=1
+    else
+      trace=$(LC_ALL=C awk '
+        { sub(/\r$/, "") }
+        /^h=/   { hosts++; host=substr($0,3) }
+        /^ip=/  { ips++; ip=substr($0,4) }
+        /^loc=/ { countries++; loc=substr($0,5) }
+        END {
+          if (hosts==1 && host=="grok.com" && ips==1 && ip~/^[0-9a-fA-F:.]+$/ &&
+              countries==1 && loc~/^[A-Z][A-Z]$/) print ip "|" loc
+        }' "$body")
+      IFS='|' read -r ip country <<<"$trace"
+      if [[ -n "$trace" ]] && ip=$(canonical_ip "$ip"); then
+        metrics="$metrics||$ip|$country"
+      else
+        metrics="$metrics|Grok trace 响应无效"
+        rc=1
+      fi
     fi
   fi
   rm -f "$body"
@@ -403,11 +420,15 @@ gemini_reachable() {
   return "$rc"
 }
 
-# Google 和 Gemini 独立记录连通性，不参与三路出口判定。
+# Google 和 AI 专线独立记录连通性，不参与三路出口判定。
 run_web_route() {
-  local prefix="$1" func="$2" payload rc=0 connect tls ttfb total code error
+  local prefix="$1" func="$2" payload rc=0 connect tls ttfb total code error ip country
   payload=$("$func") || rc=$?
-  IFS='|' read -r connect tls ttfb total code error <<<"$payload"
+  IFS='|' read -r connect tls ttfb total code error ip country <<<"$payload"
+  if [[ "$prefix" == AI ]]; then
+    AI_IP="${ip:-?}"
+    AI_COUNTRY="${country:-?}"
+  fi
   [[ "$code" =~ ^[0-9]{3}$ ]] || code=000
   case "$rc" in
     0) error="" ;;
@@ -735,7 +756,7 @@ confirm_or_commit_probe() {
 
 main_locked() {
   log "开始三路出口 IP 一致性检测（HTTPS/TCP）..."
-  local gemini="不可达"
+  local ai="不可达"
 
   if run_ip_route CN ip_china; then CN_OK=1; else CN_OK=0; fi
   cn="$ROUTE_IP"
@@ -746,17 +767,17 @@ main_locked() {
 
   run_web_route GOOGLE google_reachable
   if [[ $GOOGLE_OK == 1 ]]; then goog="可达"; else goog="不可达"; fi
-  run_web_route GEMINI gemini_reachable
-  [[ $GEMINI_OK == 1 ]] && gemini="可达"
+  run_web_route AI grok_trace
+  [[ $AI_OK == 1 ]] && ai="可达"
 
-  PROBE_SECONDS=$(awk -v a="$CN_SECONDS" -v b="$INTL_SECONDS" -v c="$GFW_SECONDS" -v d="$GOOGLE_SECONDS" -v e="$GEMINI_SECONDS" \
+  PROBE_SECONDS=$(awk -v a="$CN_SECONDS" -v b="$INTL_SECONDS" -v c="$GFW_SECONDS" -v d="$GOOGLE_SECONDS" -v e="$AI_SECONDS" \
     'BEGIN { printf "%.6f", a + b + c + d + e }')
 
   log "  国内视角 : ${cn:-获取失败}（HTTPS total ${CN_SECONDS}s, TCP ${CN_CONNECT_SECONDS}s, TLS ${CN_TLS_SECONDS}s, TTFB ${CN_TTFB_SECONDS}s, HTTP ${CN_HTTP_CODE}）"
   log "  国外视角 : ${intl:-获取失败}（HTTPS total ${INTL_SECONDS}s, TCP ${INTL_CONNECT_SECONDS}s, TLS ${INTL_TLS_SECONDS}s, TTFB ${INTL_TTFB_SECONDS}s, HTTP ${INTL_HTTP_CODE}）"
   log "  Cloudflare: ${gfw:-获取失败}（HTTPS total ${GFW_SECONDS}s, TCP ${GFW_CONNECT_SECONDS}s, TLS ${GFW_TLS_SECONDS}s, TTFB ${GFW_TTFB_SECONDS}s, HTTP ${GFW_HTTP_CODE}）"
   log "  Google 204: ${goog}（HTTPS total ${GOOGLE_SECONDS}s, TCP ${GOOGLE_CONNECT_SECONDS}s, TLS ${GOOGLE_TLS_SECONDS}s, TTFB ${GOOGLE_TTFB_SECONDS}s, HTTP ${GOOGLE_HTTP_CODE}）"
-  log "  Gemini: ${gemini}（HTTPS total ${GEMINI_SECONDS}s, TCP ${GEMINI_CONNECT_SECONDS}s, TLS ${GEMINI_TLS_SECONDS}s, TTFB ${GEMINI_TTFB_SECONDS}s, HTTP ${GEMINI_HTTP_CODE}）${GEMINI_ERROR}"
+  log "  AI 专线: ${ai} ${AI_IP}（${AI_COUNTRY}）（HTTPS total ${AI_SECONDS}s, TCP ${AI_CONNECT_SECONDS}s, TLS ${AI_TLS_SECONDS}s, TTFB ${AI_TTFB_SECONDS}s, HTTP ${AI_HTTP_CODE}）${AI_ERROR}"
 
   # 地区判定仅依赖第三路出口。
   if is_ip "$gfw"; then
