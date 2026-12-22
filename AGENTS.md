@@ -7,6 +7,7 @@
 - 不自动迁移或修改旧版应用的数据目录及启动项。
 
 - 平台范围：只维护 macOS。Windows 版本暂不维护，本地 `windows/` 目录已被 git 忽略，不纳入公开仓库；不开发、不保留 Linux 实现或打包脚本。
+- 本机编译并运行 cc 时，统一使用 `bash install.sh` 构建并安装，再用 `open /Applications/cc.app` 启动。为兼容 macOS 27 下的 Thaw，不直接运行项目目录中的 `menubar/cc.app`。
 
 ## 更新日志与提交说明
 
