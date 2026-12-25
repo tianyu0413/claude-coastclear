@@ -403,7 +403,13 @@ final class NetworkHistoryView: NSView {
 }
 
 func exitKey(_ snapshot: [String: String]) -> String {
-    ["cn", "intl", "gfw"].map { snapshot[$0] ?? "?" }.joined(separator: "|")
+    // 对照第三路已确认的双栈地址，保留本轮实际 IP 和三路一致性约束。
+    // 旧快照缺少另一协议时，不推断它的地址或沿用未经体检的结果。
+    let current = snapshot["gfw"] ?? "?"
+    let v4 = current.contains(":") ? snapshot["gfw4"] ?? "" : current
+    let v6 = current.contains(":") ? current : snapshot["gfw6"] ?? ""
+    return [snapshot["cn"] ?? "?", snapshot["intl"] ?? "?", v4, v6,
+            snapshot["consistent"] ?? "?"].joined(separator: "|")
 }
 
 enum SafetyTier: String {
@@ -675,7 +681,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let confirmed = f[2] == "stable" || f[2] == "inconsistent"
             let isIPv6 = f[3].contains(":")
-            let changed = confirmed && f[4] == "1" && (previousIPv6 == nil || previousIPv6 == isIPv6)
+            // 新记录有同协议旧地址。只有旧格式需要按相邻记录排除协议切换。
+            let hasPreviousAddress = f.count > 36 && !f[36].isEmpty
+            let changed = confirmed && f[4] == "1" && (hasPreviousAddress || previousIPv6 == nil || previousIPv6 == isIPv6)
             if confirmed { previousIPv6 = isIPv6 }
             return NetworkHistoryPoint(timestamp: timestamp, totalSeconds: total, result: f[2], ip: f[3],
                                        ipChanged: changed,

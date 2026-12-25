@@ -234,13 +234,14 @@ confirmed_risk_present() {
 
 # ── 采集: 三路出口快照(复用 cc-network.sh 的结果) ─────────────
 read_status() {
-  REGION_STATE=unknown; TIMEZONE_ALLOWED=0; SNAPSHOT_ID=""
+  REGION_STATE=unknown; TIMEZONE_ALLOWED=0; SNAPSHOT_ID=""; GFW4=""; GFW6=""
   NETWORK_STATE="unknown"; NETWORK_COMPLETE=0; NETWORK_LAST_SUCCESS=""
   CONSISTENT="unknown"; GFW_IP=""; INTL_IP=""; CN_IP=""; SYS_TZ=""; GFW_TZ=""; GOOGLE=""
   [[ -f "$STATUS" ]] || return 1
   while IFS='=' read -r k v; do
     case "$k" in
       region_state) REGION_STATE="$v" ;;
+      gfw4) GFW4="$v" ;; gfw6) GFW6="$v" ;;
       timezone_allowed) TIMEZONE_ALLOWED="$v" ;; scan_id) SNAPSHOT_ID="$v" ;;
       network) NETWORK_STATE="$v" ;; probe_complete) NETWORK_COMPLETE="$v" ;; last_success) NETWORK_LAST_SUCCESS="$v" ;;
       consistent) CONSISTENT="$v" ;; gfw) GFW_IP="$v" ;; intl) INTL_IP="$v" ;;
@@ -489,7 +490,8 @@ parse_stability() {
     IP_CHANGES=$(awk -F'|' -v since="$since_epoch" '
       $1 >= since && ($3 == "stable" || $3 == "inconsistent") {
         family = index($4, ":") ? 6 : 4
-        if ($5 == 1 && (!previous || previous == family)) n++
+        # 新记录第 37 列是同协议的上次地址，旧记录仍过滤跨协议的变化标记。
+        if ($5 == 1 && ($37 != "" || !previous || previous == family)) n++
         previous = family
       }
       END {print n+0}' "$NETWORK_HISTORY" 2>/dev/null)
@@ -1357,6 +1359,7 @@ write_cstatus() {
     echo "network=${NETWORK_STATE:-unknown}"; echo "probe_complete=${NETWORK_COMPLETE:-0}"
     echo "network_last_success=${NETWORK_LAST_SUCCESS:-}"
     echo "cn=${CN_IP:-?}"; echo "intl=${INTL_IP:-?}"; echo "gfw=${GFW_IP:-?}"
+    echo "gfw4=${GFW4:-}"; echo "gfw6=${GFW6:-}"
     echo "consistent=${CONSISTENT}"; echo "systz=${SYS_TZ}"; echo "iptz=${GFW_TZ:-?}"
     echo "tzoffset=${TZ_OFFSET} ${TZ_ABBR}"; echo "locale=${SYS_LOCALE:-?}"; echo "langs=${SYS_LANGS:-?}"
     echo "countryconfirmed=${COUNTRY_CONFIRMED:-0}"; echo "fixlocale=${FIXABLE_LOCALE_TARGET:-}"

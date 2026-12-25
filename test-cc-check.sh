@@ -281,6 +281,9 @@ ${now}|4|stable|2001:db8::1|1|1|1|1|1|1|1|1|1
 EOF
 parse_stability
 check "24h 仅统计一次确认变化" "$IP_CHANGES" 1
+awk -v now="$now" 'BEGIN{printf "%s|1|stable|3.3.3.3|1",now; for(i=6;i<=35;i++)printf "|1"; print "|grok|2.2.2.2"}' >>"$NETWORK_HISTORY"
+parse_stability
+check "中间有 IPv6 样本仍统计已确认的 IPv4 换 IP" "$IP_CHANGES" 2
 
 echo "㉔ 总评分单次探测失败保留上次有效分数，连续两次才发布"
 rm -f "$CSTATUS" "$CCANDIDATE" "$CPROBE_STATE"
@@ -343,6 +346,10 @@ check "部分失败仍保留已发现分流" "$CONSISTENT" 0
 printf '%s\n' 'consistent=1' 'network=ok' 'probe_complete=1' 'cn=1.2.3.4' 'intl=1.2.3.4' 'gfw=1.2.3.4' >"$STATUS"
 read_status
 check "本轮三路成功允许一致" "$CONSISTENT" 1
+printf '%s\n' 'gfw4=1.2.3.4' 'gfw6=2001:db8::1' >>"$STATUS"
+read_status
+write_cstatus "$CSTATUS"
+check "评分保留体检时的双栈基线" "$(status_value "$CSTATUS" gfw4)/$(status_value "$CSTATUS" gfw6)" "1.2.3.4/2001:db8::1"
 touch -t 202001010000 "$STATUS"
 read_status
 check "过期快照不能认定一致" "$CONSISTENT/$NETWORK_STATE" "unknown/stale"

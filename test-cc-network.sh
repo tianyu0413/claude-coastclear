@@ -439,6 +439,43 @@ run_sample || true
 check "继续换 IP 仍显示东京" "$(value "$STATUS" region_state)/$(value "$STATUS" gfwtz)/$(value "$STATUS" timezone_ip)" "ok/Asia/Tokyo/2001:db8::6"
 check "轮换期间不更新 IP 基线或通知" "$(cat "$STATE")/$(notification_count)" "$BASELINE/$NOTICES"
 
+printf '%s\n' '⑯-B 双栈候选可交替推进，恢复同协议旧值只取消本协议的候选'
+(
+  # 用独立目录模拟升级，沿用旧版已确认 IPv4 和一次 IPv6 观测。
+  DATA_DIR="$TEST_DIR/dual"; mkdir "$DATA_DIR"
+  STATE="$DATA_DIR/last_state"; STATUS="$DATA_DIR/status"; PROBE_STATE="$DATA_DIR/probe_state"
+  HISTORY="$DATA_DIR/network_history"; NOTIFY_LOG="$DATA_DIR/notifications"
+  trap - EXIT
+  V6=2001:db8::10; NEXT6=2001:db8::20
+  printf '%s\n' "stable_ip=$OLD_IP" stable_consistent=1 network=verifying \
+    "pending_key=$V6|1|$OLD_IP|$OLD_IP|$V6" pending_count=1 >"$PROBE_STATE"
+  dual_sample() {
+    set_sample "$OLD_IP" "$OLD_IP" "$1"
+    main >/dev/null || true
+  }
+  dual_sample "$OLD_IP"
+  check "旧 IPv4 立即可用，不打断旧版 IPv6 候选" "$(value "$STATUS" network)/$(value "$PROBE_STATE" pending_count6)" ok/1
+  dual_sample "$V6"
+  check "升级后两种协议均确认" "$(value "$STATUS" network)/$(value "$STATUS" gfw4)/$(value "$STATUS" gfw6)" "ok/$OLD_IP/$V6"
+  dual_sample "$OLD_IP"; dual_sample "$V6"
+  check "稳定双栈交替均无需复核" "$(awk -F'|' '$3=="stable"{n++}END{print n+0}' "$HISTORY")/$(notification_count)" 4/0
+  dual_sample "$NEW_IP"; dual_sample "$NEXT6"
+  check "两个新 IP 均停留在 1/2" "$(value "$PROBE_STATE" pending_count4)/$(value "$PROBE_STATE" pending_count6)/$(notification_count)" 1/1/0
+  dual_sample "$OLD_IP"
+  check "回到旧 IPv4 只取消 IPv4 候选" "$(value "$PROBE_STATE" pending_count4)/$(value "$PROBE_STATE" pending_count6)/$(value "$STATUS" network)" 0/1/ok
+  dual_sample "$NEXT6"
+  check "隔着 IPv4 仍能确认 IPv6，通知只对比同协议地址" "$(cat "$NOTIFY_LOG")" "出口 IP 变化|$V6 → $NEXT6"
+  check "历史标记同协议旧地址" "$(awk -F'|' 'END{print $5,$37}' "$HISTORY")" "1 $V6"
+  dual_sample "$NEW_IP"; dual_sample "$NEXT6"
+  check "IPv6 正常刷新，IPv4 仍需第二次" "$(value "$STATUS" network)/$(value "$STATUS" gfw4)/$(value "$PROBE_STATE" pending_count4)" "ok/$OLD_IP/1"
+  dual_sample "$NEW_IP"; dual_sample "$NEXT6"; dual_sample "$NEW_IP"
+  check "IPv4 真实变化只通知一次" "$(grep -c "^出口 IP 变化|$OLD_IP → $NEW_IP$" "$NOTIFY_LOG")" 1
+  check "两次真实换 IP 和一次冲突，不反复告警" "$(awk -F'|' '$5==1{n++}END{print n+0}' "$HISTORY")/$(notification_count)" 2/3
+  dual_sample "$V6"; dual_sample ""; dual_sample "$V6"
+  check "检测失败打断新地址确认" "$(value "$STATUS" network)/$(value "$STATUS" gfw6)/$(value "$PROBE_STATE" pending_count6)" "verifying/$NEXT6/1"
+  exit "$FAIL"
+) || FAIL=1
+
 printf '%s\n' '⑰ 手动等待检测锁，后台仍跳过'
 (
   WAIT_FOR_LOCK=1

@@ -22,7 +22,7 @@ LOG="$DATA_DIR/cc-network.log"
 if [[ -f "$LOG" ]] && [[ $(stat -f %z "$LOG" 2>/dev/null || echo 0) -gt 5242880 ]]; then
   tail -2000 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
 fi
-STATE="$DATA_DIR/last_state"          # 上次已确认的“出口IP|是否一致”，用于变化告警
+STATE="$DATA_DIR/last_state"          # 最近一次确认的“出口IP|是否一致”，兼容旧版
 STATUS="$DATA_DIR/status"             # 给菜单栏 App 读取的快照（key=value）
 PROBE_STATE="$DATA_DIR/probe_state"   # 网络波动计数和待确认候选
 HISTORY="$DATA_DIR/network_history"    # 最近 24 小时分路成功状态与耗时
@@ -92,6 +92,8 @@ write_status() {
     echo "gfw_error=${GFW_ERROR:-}"
     echo "probe_complete=$([[ -n "$cn" && "$cn" != "?" && -n "$intl" && "$intl" != "?" && -n "$gfw" && "$gfw" != "?" ]] && echo 1 || echo 0)"
     echo "last_confirmed_ip=${STABLE_IP:-?}"
+    echo "gfw4=${STABLE_ADDR[4]}"
+    echo "gfw6=${STABLE_ADDR[6]}"
     echo "cn=$cn"
     echo "intl=$intl"
     echo "gfw=$gfw"
@@ -122,13 +124,17 @@ write_status() {
 }
 
 write_probe_state() {
-  local tmp="${PROBE_STATE}.tmp.$$"
+  local tmp="${PROBE_STATE}.tmp.$$" family
   {
     echo "stable_ip=$STABLE_IP"
     echo "stable_consistent=$STABLE_CONSISTENT"
     echo "failure_count=$FAILURE_COUNT"
-    echo "pending_key=$PENDING_KEY"
-    echo "pending_count=$PENDING_COUNT"
+    for family in 4 6; do
+      echo "stable_ip${family}=${STABLE_ADDR[family]}"
+      echo "stable_consistent${family}=${STABLE_MATCH[family]}"
+      echo "pending_key${family}=${PENDING_KEY[family]}"
+      echo "pending_count${family}=${PENDING_COUNT[family]}"
+    done
     echo "network=$NETWORK_STATE"
     echo "last_success=$LAST_SUCCESS"
     echo "stable_timezone=$STABLE_TIMEZONE"
@@ -149,7 +155,7 @@ write_confirmed_state() {
 # 前 29 列保留旧版布局。第 30–35 列为第五路耗时与状态，第 36 列标明探针，区分旧 Gemini 样本。
 # 写入时顺便裁掉 24 小时以前的数据，并限制最多 5000 行，手动频繁检测也不会无限增长。
 record_history() {
-  local result="$1" ip="$2" changed="$3"
+  local result="$1" ip="$2" changed="$3" previous="${4:-}"
   local now cutoff tmp
   now=$(date +%s); cutoff=$(( now - HISTORY_WINDOW )); tmp="${HISTORY}.tmp.$$"
   {
@@ -167,6 +173,8 @@ record_history() {
       "$GOOGLE_CONNECT_SECONDS" "$GOOGLE_TLS_SECONDS" "$GOOGLE_TTFB_SECONDS" "$GOOGLE_HTTP_CODE"
       "$AI_SECONDS" "$AI_OK" "$AI_CONNECT_SECONDS" "$AI_TLS_SECONDS" "$AI_TTFB_SECONDS" "$AI_HTTP_CODE" "grok"
     )
+    # 换 IP 时附上同协议旧地址，避免上一轮恰好是另一协议时丢失真实变化。
+    if [[ "$changed" == 1 ]]; then fields+=("$previous"); fi
     printf '%s\n' "${fields[*]}"
   } >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
   mv -f "$tmp" "$HISTORY" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
@@ -188,7 +196,10 @@ read_snapshot() {
 }
 
 load_probe_state() {
-  STABLE_IP=""; STABLE_CONSISTENT=""; FAILURE_COUNT=0; PENDING_KEY=""; PENDING_COUNT=0
+  STABLE_IP=""; STABLE_CONSISTENT=""; FAILURE_COUNT=0
+  STABLE_ADDR=([4]="" [6]=""); STABLE_MATCH=([4]="" [6]="")
+  PENDING_KEY=([4]="" [6]=""); PENDING_COUNT=([4]=0 [6]=0)
+  local family old_pending="" old_count=0
   REGION_STATE=unknown; REGION_LAST_SUCCESS=""; TIMEZONE_ALLOWED=0
   NETWORK_STATE="ok"; LAST_SUCCESS=""; STABLE_TIMEZONE=""; TIMEZONE_IP=""
   PENDING_TIMEZONE=""; PENDING_TZ_COUNT=0; TIMEZONE_DETAIL=""
@@ -197,8 +208,12 @@ load_probe_state() {
     while IFS='=' read -r k v; do
       case "$k" in
         stable_ip) STABLE_IP="$v" ;; stable_consistent) STABLE_CONSISTENT="$v" ;;
-        failure_count) FAILURE_COUNT="$v" ;; pending_key) PENDING_KEY="$v" ;;
-        pending_count) PENDING_COUNT="$v" ;; network) NETWORK_STATE="$v" ;;
+        failure_count) FAILURE_COUNT="$v" ;; network) NETWORK_STATE="$v" ;;
+        stable_ip[46]) STABLE_ADDR[${k: -1}]="$v" ;;
+        stable_consistent[46]) STABLE_MATCH[${k: -1}]="$v" ;;
+        pending_key[46]) PENDING_KEY[${k: -1}]="$v" ;;
+        pending_count[46]) PENDING_COUNT[${k: -1}]="$v" ;;
+        pending_key) old_pending="$v" ;; pending_count) old_count="$v" ;;
         last_success) LAST_SUCCESS="$v" ;; region_last_success) REGION_LAST_SUCCESS="$v" ;;
         stable_timezone) STABLE_TIMEZONE="$v" ;; timezone_ip) TIMEZONE_IP="$v" ;;
         pending_timezone) PENDING_TIMEZONE="$v" ;;
@@ -207,7 +222,6 @@ load_probe_state() {
     done <"$PROBE_STATE"
   fi
   [[ "$FAILURE_COUNT" =~ ^[0-9]+$ ]] || FAILURE_COUNT=0
-  [[ "$PENDING_COUNT" =~ ^[0-9]+$ ]] || PENDING_COUNT=0
   [[ "$PENDING_TZ_COUNT" =~ ^[0-9]+$ ]] || PENDING_TZ_COUNT=0
 
   # 从旧版本升级时没有 probe_state；用既有 last_state/status 建立有效基线，避免首次失败清空 IP。
@@ -222,6 +236,19 @@ load_probe_state() {
   fi
   [[ -n "$LAST_SUCCESS" ]] || LAST_SUCCESS="$SNAP_LAST_SUCCESS"
   [[ -n "$STABLE_CONSISTENT" ]] || STABLE_CONSISTENT="$SNAP_CONSISTENT"
+  # 老版本只有最近一个协议的基线和候选，不能拿它推断另一协议的出口。
+  if [[ -n "$STABLE_IP" ]]; then
+    family=4; [[ "$STABLE_IP" == *:* ]] && family=6
+    STABLE_ADDR[family]="$STABLE_IP"
+    STABLE_MATCH[family]="$STABLE_CONSISTENT"
+  fi
+  if [[ -n "$old_pending" && "$old_count" == 1 ]]; then
+    family=4; [[ "${old_pending%%|*}" == *:* ]] && family=6
+    PENDING_KEY[family]="$old_pending"; PENDING_COUNT[family]=1
+  fi
+  for family in 4 6; do
+    [[ "${PENDING_COUNT[family]}" == 1 ]] || PENDING_COUNT[family]=0
+  done
   [[ -n "$STABLE_TIMEZONE" ]] || STABLE_TIMEZONE="$SNAP_GFWTZ"
   # v4.4 以前没有独立的时区权威出口；可从已确认 Cloudflare 出口平滑迁移。
   if [[ -z "$TIMEZONE_IP" ]]; then
@@ -604,7 +631,7 @@ sync_timezone_from_gfw() {
 
 handle_incomplete_probe() {
   FAILURE_COUNT=$(( FAILURE_COUNT + 1 ))
-  PENDING_KEY=""; PENDING_COUNT=0
+  PENDING_KEY=([4]="" [6]=""); PENDING_COUNT=([4]=0 [6]=0)
   local missing=""
   [[ -z "$cn" ]] && missing="${missing}国内/"
   [[ -z "$intl" ]] && missing="${missing}国外/"
@@ -627,39 +654,36 @@ handle_incomplete_probe() {
 
 confirm_or_commit_probe() {
   local tz_ip="$1" consistent="$2"
+  # 只让第三路同协议的下一次完整观测推进或撤销本协议候选。
+  local family=4
+  [[ "$tz_ip" == *:* ]] && family=6
+  local prev_ip="${STABLE_ADDR[family]}" prev_ok="${STABLE_MATCH[family]}"
   local candidate_key="${tz_ip}|${consistent}|${cn}|${intl}|${gfw}"
-  local needs_confirmation=0
+  local recovering="$FAILURE_COUNT" confirmed_change=0
+  FAILURE_COUNT=0
 
-  if [[ -n "$STABLE_IP" ]] && { [[ "$NETWORK_STATE" != "ok" ]] || [[ "$tz_ip" != "$STABLE_IP" ]] || [[ "$consistent" != "$STABLE_CONSISTENT" ]]; }; then
-    needs_confirmation=1
-  fi
-
-  if [[ $needs_confirmation -eq 1 ]]; then
-    if [[ "$PENDING_KEY" == "$candidate_key" ]]; then
-      PENDING_COUNT=$(( PENDING_COUNT + 1 ))
+  # 首次安装直接建立基线。新增协议也须确认两次，但不会算作换 IP。
+  if [[ -n "$STABLE_IP" && ( $recovering -gt 0 || "$tz_ip" != "$prev_ip" || "$consistent" != "$prev_ok" ) ]]; then
+    if [[ "${PENDING_KEY[family]}" == "$candidate_key" ]]; then
+      PENDING_COUNT[family]=$(( PENDING_COUNT[family] + 1 ))
     else
-      PENDING_KEY="$candidate_key"
-      PENDING_COUNT=1
+      PENDING_KEY[family]="$candidate_key"
+      PENDING_COUNT[family]=1
     fi
-    FAILURE_COUNT=0
-
-    if [[ $PENDING_COUNT -lt $CONFIRM_REQUIRED ]]; then
+    if [[ ${PENDING_COUNT[family]} -lt $CONFIRM_REQUIRED ]]; then
       NETWORK_STATE="verifying"
-      local detail="本轮有效结果复核中；历史基线暂不更新"
       write_probe_state
-      write_preserved_status "$NETWORK_STATE" 0 "$PENDING_COUNT" "$detail"
+      write_preserved_status "$NETWORK_STATE" 0 "${PENDING_COUNT[family]}" "IPv${family} 出口复核中；历史基线暂不更新"
       record_history "verifying" "$tz_ip" 0
-      log "⏳ 出口结果待确认：${tz_ip}（${PENDING_COUNT}/${CONFIRM_REQUIRED}），暂不替换 ${STABLE_IP}"
+      log "⏳ IPv${family} 出口结果待确认：${tz_ip}（${PENDING_COUNT[family]}/${CONFIRM_REQUIRED}），上次同协议出口 ${prev_ip:-未知}"
       return 1
     fi
   fi
 
-  # 首次有效结果、稳定状态的常规刷新，或候选连续两次确认后，在这里正式提交。
-  local previous_stable="$STABLE_IP" confirmed_change=0
-  if same_family "$previous_stable" "$tz_ip" && [[ "$previous_stable" != "$tz_ip" ]]; then confirmed_change=1; fi
-  STABLE_IP="$tz_ip"
-  STABLE_CONSISTENT="$consistent"
-  FAILURE_COUNT=0; PENDING_KEY=""; PENDING_COUNT=0; NETWORK_STATE="ok"
+  if [[ -n "$prev_ip" && "$prev_ip" != "$tz_ip" ]]; then confirmed_change=1; fi
+  STABLE_ADDR[family]="$tz_ip"; STABLE_MATCH[family]="$consistent"
+  PENDING_KEY[family]=""; PENDING_COUNT[family]=0
+  STABLE_IP="$tz_ip"; STABLE_CONSISTENT="$consistent"; NETWORK_STATE="ok"
   LAST_SUCCESS=$(date '+%Y-%m-%d %H:%M:%S')
 
   local gfwtz="$STABLE_TIMEZONE"
@@ -669,33 +693,25 @@ confirm_or_commit_probe() {
     "ok" 0 0 "三路探测完成" "$LAST_SUCCESS"
   write_probe_state
   if [[ "$consistent" == "1" ]]; then
-    record_history "stable" "$tz_ip" "$confirmed_change"
+    record_history "stable" "$tz_ip" "$confirmed_change" "$prev_ip"
   else
-    record_history "inconsistent" "$tz_ip" "$confirmed_change"
+    record_history "inconsistent" "$tz_ip" "$confirmed_change" "$prev_ip"
   fi
 
   # 只有已确认的有效 IP/一致性变化才告警；获取失败永远不会写成 none。
   if [[ "$MODE" != "dryrun" ]]; then
-    local prev_state=""; [[ -f "$STATE" ]] && prev_state=$(cat "$STATE" 2>/dev/null)
-    local cur_state="${tz_ip}|${consistent}"
-    if [[ -n "$prev_state" && "$prev_state" != "$cur_state" ]]; then
-      local prev_ip="${prev_state%%|*}" prev_ok="${prev_state##*|}"
-      # 旧版本可能把获取失败写成 none；升级后的第一次成功只重建基线，不再补发 none -> IP。
-      if is_ip "$prev_ip"; then
-        if same_family "$prev_ip" "$tz_ip" && [[ "$prev_ip" != "$tz_ip" ]]; then
-          log "🔔 出口 IP 变化: ${prev_ip} -> ${tz_ip}"
-          notify "出口 IP 变化" "${prev_ip} → ${tz_ip}"
-        fi
-        if [[ "$prev_ok" != "$consistent" ]]; then
-          if [[ "$consistent" == "1" ]]; then
-            notify "出口已恢复正常" "同协议出口未发现冲突"
-          else
-            notify "⚠️ 出口 IP 异常" "同协议出口地址不一致"
-          fi
-        fi
+    if [[ $confirmed_change == 1 ]]; then
+      log "🔔 出口 IP 变化: ${prev_ip} -> ${tz_ip}"
+      notify "出口 IP 变化" "${prev_ip} → ${tz_ip}"
+    fi
+    if [[ -n "$prev_ok" && "$prev_ok" != "$consistent" ]]; then
+      if [[ "$consistent" == "1" ]]; then
+        notify "出口已恢复正常" "同协议出口未发现冲突"
+      else
+        notify "⚠️ 出口 IP 异常" "同协议出口地址不一致"
       fi
     fi
-    write_confirmed_state "$cur_state"
+    write_confirmed_state "${tz_ip}|${consistent}"
   fi
 
   if [[ "$MODE" == "check" ]]; then

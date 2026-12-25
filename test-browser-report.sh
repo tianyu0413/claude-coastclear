@@ -34,6 +34,11 @@ struct Dump {
         let history = AppDelegate.parseNetworkHistory(rows.joined(separator: "\n"))
         precondition(history.count == 5 && history.prefix(3).allSatisfy { $0.ai == nil })
         precondition(history[3].ai?.httpCode == 200 && history[3].ai?.ttfbSeconds == 0.2)
+        let v6 = four.replacingOccurrences(of: "1.2.3.4|0|", with: "2001:db8::1|1|")
+        let swapped = four.replacingOccurrences(of: "1.2.3.4|0|", with: "5.6.7.8|1|")
+        let mixed = ["\(stamp-2)" + four, "\(stamp-1)" + v6,
+                     "\(stamp)" + swapped + details + "|0.5|1|0.05|0.1|0.2|200|grok|1.2.3.4"]
+        precondition(AppDelegate.parseNetworkHistory(mixed.joined(separator:"\n")).map(\.ipChanged) == [false, false, true])
         let stats = RouteStatistics(.ai, history: history)
         precondition(stats.samples.count == 2 && stats.rate == 50 && stats.failures == 1 && stats.average == 0.5)
         precondition(RouteStatistics(.gfw, history: history).successes.count == 5)
@@ -113,6 +118,22 @@ struct Dump {
         precondition(SafetyTier.evaluate(net, score, [:], now: 1001) == .safe)
         precondition(SafetyTier.evaluate(net, score, ["state":"verifying"], now: 1001) == .pending)
         precondition(SafetyTier.evaluate(net, score, [:], now: 1400) == .pending)
+        var dual = net
+        dual["gfw4"]="1.2.3.4"; dual["gfw6"]="2001:db8::1"
+        var checked = score
+        checked["gfw4"]=dual["gfw4"]; checked["gfw6"]=dual["gfw6"]
+        dual["gfw"]=dual["gfw6"]; dual["timezone_ip"]=dual["gfw6"]
+        precondition(SafetyTier.evaluate(dual, checked, [:], now: 1001) == .safe)
+        var dualSchedule = ExitCheckSchedule()
+        dualSchedule.finish(checked, now: now)
+        precondition(!dualSchedule.shouldStart(dual, busy: false, now: now))
+        precondition(SafetyTier.evaluate(dual, score, [:], now: 1001) == .pending)
+        dual["network"]="verifying"
+        precondition(SafetyTier.evaluate(dual, checked, [:], now: 1001) == .pending)
+        dual["network"]="ok"; dual["gfw"]="2001:db8::2"; dual["timezone_ip"]=dual["gfw"]
+        dual["gfw6"]=dual["gfw"]
+        precondition(dualSchedule.shouldStart(dual, busy: false, now: now))
+        precondition(SafetyTier.evaluate(dual, checked, [:], now: 1001) == .pending)
         score["intl"]="5.6.7.8"
         precondition(SafetyTier.evaluate(net, score, [:], now: 1001) == .pending)
         score["intl"]="1.2.3.4"; score["safeuse"]="0"; score["risklevel"]="高风险"
